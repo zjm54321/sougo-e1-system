@@ -1,0 +1,18 @@
+[Unit]
+StartLimitIntervalSec=120
+StartLimitBurst=5
+Description=Sogou RK816 battery health and low-power guard
+After=local-fs.target
+
+[Service]
+MemoryMax=32M
+Type=simple
+ExecStart=/usr/local/sbin/sogou-battery-guard
+Restart=on-failure
+RestartSec=15
+RuntimeDirectory=sogou
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

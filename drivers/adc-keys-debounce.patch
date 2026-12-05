@@ -1,0 +1,22 @@
+--- a/drivers/input/keyboard/adc-keys.c
++++ b/drivers/input/keyboard/adc-keys.c
+@@ -25,6 +25,7 @@ struct adc_keys_state {
+ 	struct iio_channel *channel;
+ 	u32 num_keys;
+ 	u32 last_key;
++	u32 pending_key;
+ 	u32 keyup_voltage;
+ 	const struct adc_keys_button *map;
+ };
+@@ -53,6 +54,11 @@ static void adc_keys_poll(struct input_dev *input)
+ 	if (abs(st->keyup_voltage - value) < closest)
+ 		keycode = 0;
+ 
++	if (keycode != st->pending_key) {
++		st->pending_key = keycode;
++		return;
++	}
++
+ 	if (st->last_key && st->last_key != keycode)
+ 		input_report_key(input, st->last_key, 0);
+ 

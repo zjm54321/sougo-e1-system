@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+case "${1-}" in
+    minimal|normal) [ "$#" -eq 1 ] || exit 2 ;;
+    *) echo 'Usage: sogou-mode-switch minimal|normal' >&2; exit 2 ;;
+esac
+
+if [ "$1" = minimal ]; then
+    # Migrate only rauc_boot; retain BOOT_ORDER, retry counts and other settings.
+    read -r boot_command < /opt/sogou/rauc-boot.env
+    case "$boot_command" in
+        *sogou_mode*) ;;
+        *) echo 'Missing Minimal Mode rauc_boot command' >&2; exit 1 ;;
+    esac
+    installed=$(fw_printenv -n rauc_boot) || installed=
+    if [ "$installed" != "$boot_command" ]; then
+        fw_setenv rauc_boot "$boot_command"
+    fi
+    fw_setenv sogou_mode minimal
+    sync
+    exec systemctl reboot
+else
+    fw_setenv sogou_mode normal
+    sync
+    exec reboot
+fi

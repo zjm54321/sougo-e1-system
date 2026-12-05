@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mountpoint -q /data
+device=$(readlink -f /dev/disk/by-partlabel/data)
+[ "$device" = /dev/mmcblk0p12 ] || { echo "Refusing non-p12 data device: $device" >&2; exit 1; }
+[ "$(cat /sys/class/block/mmcblk0p12/start)" = 8687616 ]
+# GPT already spans the full eMMC. Grow ONLY the initial data filesystem;
+# never repartition the disk or resize either rootfs slot at first boot.
+resize2fs "$device"
+touch /data/.sogou-data-grown

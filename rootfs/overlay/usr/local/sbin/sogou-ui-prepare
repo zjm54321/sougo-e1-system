@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
+    printf '0\n' > /sys/class/graphics/fbcon/cursor_blink || true
+fi
+dmesg -n 1 2>/dev/null || true
+# Keep codec warm-up out of the Watch Face startup path.
+/usr/local/sbin/sogou-audio-init </dev/null >/dev/null 2>&1 &

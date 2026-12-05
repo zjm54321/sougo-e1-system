@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""AW2015/pwm-gpio LED states and gpio-vibrator force-feedback choreography."""
+
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+RUN = Path("/run/sogou")
+RGB_LOCK = Path("/run/sogou-ui-rgb-lock")
+LEDS = Path("/sys/class/leds")
+PULSES = {
+    "tap": [18], "confirm": [24], "mark": [24], "start": [35], "rec": [35],
+    "pause": [22, 22], "stop": [22, 22], "power": [80], "boot": [80],
+    "shutdown": [80], "final": [95], "error": [50, 50, 50],
+}
+COLORS = {
+    "idle": (0, 0, 0), "sleep": (0, 0, 0), "recording": (14, 0, 0),
+    "paused": (0, 0, 0), "recording_pause": (0, 0, 0),
+    "bt_mic": (0, 0, 16), "charging": (48, 16, 0),
+    "full": (0, 28, 0),
+}
+BATTERY_STATES = ("idle", "sleep", "charging", "full")
+LED_STATE = RUN / "led_haptic_state.json"
+EVENT = struct.Struct("@llHHi")
+RECORDING_PAUSE = ((255, 120), (255, 0), (0, 120), (0, 0),
+                   (255, 120), (255, 0), (0, 650), (0, 0))
+
+
+class FFTrigger(ctypes.Structure):
+    _fields_ = [("button", ctypes.c_uint16), ("interval", ctypes.c_uint16)]
+
+
+class FFReplay(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint16), ("delay", ctypes.c_uint16)]
+
+
+class FFRumble(ctypes.Structure):
+    _fields_ = [("strong_magnitude", ctypes.c_uint16), ("weak_magnitude", ctypes.c_uint16)]
+
+
+class FFUnion(ctypes.Union):
+    # Linux ff_periodic_effect is the largest union member (32 bytes on LP64).
+    _fields_ = [("rumble", FFRumble), ("alignment", ctypes.c_uint64 * 4)]
+
+
+class FFEffect(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint16), ("id", ctypes.c_int16), ("direction", ctypes.c_uint16),
+        ("trigger", FFTrigger), ("replay", FFReplay), ("u", FFUnion),
+    ]
+
+
+def write_led(
+    led: Path,
+    brightness: int,
+    *,
+    pattern: tuple[tuple[int, int], ...] = (),
+    blink: bool = False,
+) -> None:
+    """Replace the old trigger with a solid value, repeating pattern, or blink."""
+    trigger = led / "trigger"
+    available = trigger.read_text().replace("[", "").replace("]", "").split() if trigger.exists() else []
+    if trigger.exists():
+        trigger.write_text("none\n")
+    maximum = int((led / "max_brightness").read_text())
+    value = min(maximum, max(0, brightness))
+    level = led / "brightness"
+    level.write_text("0\n" if pattern else f"{value}\n")
+    if blink:
+        if "timer" in available:
+            trigger.write_text("timer\n")
+            (led / "delay_on").write_text("180\n")
+            (led / "delay_off").write_text("180\n")
+            return
+        pattern = ((value, 180), (value, 0), (0, 180), (0, 0))
+    if pattern:
+        if "pattern" not in available:
+            raise OSError("pattern LED trigger is unavailable")
+        trigger.write_text("pattern\n")
+        (led / "repeat").write_text("-1\n")
+        (led / "pattern").write_text(" ".join(f"{min(step, maximum)} {ms}" for step, ms in pattern) + "\n")
+
+
+def set_led(state: str, *, battery: bool = False) -> dict:
+    """Persist the legacy RGB exclusion marker, including throughout sleep."""
+    if battery:
+        try:
+            owner = RGB_LOCK.read_text().strip()
+        except FileNotFoundError:
+            owner = ""
+        if owner and owner not in {f"sogou-led-haptic:{name}" for name in BATTERY_STATES}:
+            return {"led": state, "skipped": "RGB owned by an activity"}
+        if owner == f"sogou-led-haptic:{state}":
+            try:
+                previous = json.loads(LED_STATE.read_text())
+                if previous.get("led") == state and not previous.get("errors"):
+                    return previous
+            except (OSError, ValueError):
+                pass
+
+    # This marker intentionally stays present after the CLI exits: removing it
+    # would let sogou-status-led relight sleep/idle. All subsequent led commands
+    # update the same marker; the UI may take over via its existing lock protocol.
+    RGB_LOCK.write_text(f"sogou-led-haptic:{state}\n")
+    errors = []
+    for name, value in zip(("red", "green", "blue"), COLORS[state]):
+        led = LEDS / name
+        try:
+            pattern = ((0, 1400), (value, 1400)) if state == "charging" and value else ()
+            write_led(led, value, pattern=pattern)
+        except (OSError, ValueError) as exc:
+            errors.append(f"{led}: {exc}")
+    key = LEDS / "key_led"
+    try:
+        maximum = int((key / "max_brightness").read_text())
+        if state == "recording":
+            write_led(key, maximum, pattern=((0, 350), (0, 80), (255, 950), (255, 120), (0, 950)))
+        elif state in ("paused", "recording_pause"):
+            write_led(key, maximum, pattern=RECORDING_PAUSE)
+        elif state == "bt_mic":
+            write_led(key, max(1, maximum // 2))
+        else:
+            write_led(key, 0)
+    except (OSError, ValueError) as exc:
+        errors.append(f"{key}: {exc}")
+    result = {"led": state, "rgb_lock": str(RGB_LOCK), "errors": errors}
+    LED_STATE.write_text(json.dumps(result, sort_keys=True) + "\n")
+    return result
+
+
+def vibrator_node() -> Path:
+    """Discover FF_RUMBLE-capable gpio-vibrator, preferring a stable by-path link."""
+    candidates = []
+    for event in Path("/sys/class/input").glob("event*"):
+        try:
+            name = (event / "device/name").read_text().strip().lower()
+            caps = int("".join((event / "device/capabilities/ff").read_text().split()), 16)
+            if ("vibrator" in name or "vibrator" in str((event / "device").resolve())) and caps & (1 << 0x50):
+                candidates.append(Path("/dev/input") / event.name)
+        except (OSError, ValueError):
+            continue
+    for link in Path("/dev/input/by-path").glob("*"):
+        if link.resolve() in candidates:
+            return link
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError("no gpio-vibrator FF_RUMBLE event node")
+
+
+def rumble(kind: str) -> dict:
+    """Use evdev FF_RUMBLE with kernel-timed pulses, never raw GPIO toggles."""
+    try:
+        if (RUN / "sound_mode").read_text().strip() == "silent":
+            return {"haptic": kind, "suppressed": True, "reason": "silent"}
+    except FileNotFoundError:
+        pass
+    try:
+        level = Path("/var/lib/sogou/haptic_level").read_text().strip()
+    except FileNotFoundError:
+        level = "medium"
+    scale = {"light": 0.7, "medium": 1.0, "strong": 1.4}.get(level, 1.0)
+    pulses = [max(12, round(duration * scale)) for duration in PULSES[kind]]
+    node = vibrator_node()
+    if ctypes.sizeof(ctypes.c_void_p) != 8 or ctypes.sizeof(FFEffect) != 48:
+        raise RuntimeError("FF effect ABI requires LP64 (Debian aarch64)")
+    fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+    effect_id = None
+    try:
+        for index, duration in enumerate(pulses):
+            if index:
+                time.sleep(0.055)
+            effect = FFEffect()
+            effect.type, effect.id = 0x50, -1 if effect_id is None else effect_id
+            effect.replay.length = duration
+            # gpio-vibrator ignores amplitude but retain sensible tier semantics
+            # for a PWM-capable rumble driver using the same FF interface.
+            strength = 0x8000 if kind == "tap" else 0xC000 if kind in ("confirm", "mark") else 0xFFFF
+            effect.u.rumble.strong_magnitude = strength
+            effect.u.rumble.weak_magnitude = strength
+            raw = bytearray(bytes(effect))
+            fcntl.ioctl(fd, 0x40000000 | (ctypes.sizeof(effect) << 16) | (ord("E") << 8) | 0x80, raw, True)
+            effect_id = FFEffect.from_buffer_copy(raw).id
+            os.write(fd, EVENT.pack(0, 0, 0x15, effect_id, 1))
+            time.sleep(duration / 1000)
+        return {"haptic": kind, "suppressed": False, "pulses_ms": pulses, "device": str(node)}
+    finally:
+        if effect_id is not None:
+            try:
+                os.write(fd, EVENT.pack(0, 0, 0x15, effect_id, 0))
+                fcntl.ioctl(fd, 0x40044581, effect_id)  # EVIOCRMFF
+            finally:
+                os.close(fd)
+        else:
+            os.close(fd)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    led = commands.add_parser("led")
+    led.add_argument("state", choices=tuple(COLORS))
+    led.add_argument("--battery", action="store_true", help="do not override an activity LED state")
+    haptic = commands.add_parser("haptic")
+    haptic.add_argument("kind", choices=tuple(PULSES))
+    args = parser.parse_args()
+    if args.command == "led" and args.battery and args.state not in BATTERY_STATES:
+        led.error("--battery requires idle, charging, or full")
+    try:
+        RUN.mkdir(parents=True, exist_ok=True)
+        with (RUN / "led_haptic.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = set_led(args.state, battery=args.battery) if args.command == "led" else rumble(args.kind)
+        print(json.dumps(result, sort_keys=True))
+        return int(bool(result.get("errors")))
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

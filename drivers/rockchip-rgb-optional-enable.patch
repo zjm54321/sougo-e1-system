@@ -1,0 +1,13 @@
+--- a/drivers/gpu/drm/rockchip/rockchip_rgb.c
++++ b/drivers/gpu/drm/rockchip/rockchip_rgb.c
+@@ -605,6 +605,10 @@ static int rockchip_mcu_panel_init(struct rockchip_rgb *rgb)
+ 	mcu_panel->enable_gpio = devm_fwnode_gpiod_get_index(dev, &np_mcu_panel->fwnode,
+ 							     "enable", 0, GPIOD_ASIS,
+ 							     fwnode_get_name(&np_mcu_panel->fwnode));
++	/* Linux 6.12 has no devm_fwnode_gpiod_get_index_optional(). */
++	if (PTR_ERR_OR_ZERO(mcu_panel->enable_gpio) == -ENOENT)
++		mcu_panel->enable_gpio = NULL;
++
+ 	if (IS_ERR(mcu_panel->enable_gpio)) {
+ 		DRM_DEV_ERROR(dev, "failed to find mcu panel enable GPIO\n");
+ 		return PTR_ERR(mcu_panel->enable_gpio);

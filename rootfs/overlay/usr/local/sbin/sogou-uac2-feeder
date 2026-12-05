@@ -1,0 +1,103 @@
+#!/bin/bash
+# Bridge the mono DSP stream to the gadget's host-facing capture endpoint.
+set -eu
+umask 077
+
+run=/run/sogou
+config=/sys/kernel/config/usb_gadget/sogou-e1/functions/uac2.usb0
+pidfile=$run/uac2-feeder.pid
+fifo=$run/uac2-feeder.pcm
+dsp=/opt/sogou/bin/sogou-audio-dsp
+dsp_pid=
+player_pid=
+
+mkdir -p "$run"
+exec >"$run/uac2-feeder.log" 2>&1
+
+log() {
+    printf '[%(%F %T)T] %s\n' -1 "$*"
+}
+
+stop_pipeline() {
+    if [[ -n $dsp_pid ]]; then
+        kill -TERM "$dsp_pid" 2>/dev/null || true
+    fi
+    if [[ -n $player_pid ]]; then
+        kill -TERM "$player_pid" 2>/dev/null || true
+    fi
+    if [[ -n $dsp_pid ]]; then
+        wait "$dsp_pid" 2>/dev/null || true
+    fi
+    if [[ -n $player_pid ]]; then
+        wait "$player_pid" 2>/dev/null || true
+    fi
+    dsp_pid=
+    player_pid=
+}
+
+cleanup() {
+    trap '' INT TERM
+    stop_pipeline
+    if read -r owner 2>/dev/null < "$pidfile" && [[ $owner == "$$" ]]; then
+        rm -f -- "$fifo" "$pidfile"
+        log "feeder stopped"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+if ! (set -o noclobber; printf '%s\n' "$$" > "$pidfile"); then
+    log "feeder PID already recorded"
+    exit 1
+fi
+
+# In f_uac2 p_* is gadget ALSA playback -> USB IN (the host microphone).
+mask=$(<"$config/p_chmask")
+rate=$(<"$config/p_srate")
+width=$(<"$config/p_ssize")
+if [[ $mask != 1 || $rate != 48000 ]]; then
+    log "unsupported gadget format: p_chmask=$mask p_srate=$rate (DSP auto outputs mono at 48 kHz)"
+    exit 1
+fi
+case "$width" in
+    2) bits=16; format=S16_LE ;;
+    3) bits=24; format=S24_3LE ;;
+    *) log "unsupported gadget sample size: $width"; exit 1 ;;
+esac
+if [[ ! -x $dsp ]]; then
+    log "DSP executable missing: $dsp"
+    exit 1
+fi
+
+card=
+for ((attempt = 0; attempt < 30; attempt++)); do
+    if [[ -r /proc/asound/cards ]]; then
+        card=$(awk -F '[][]' '$2 ~ /^UAC2Gadget(_[[:xdigit:]]+)?[[:space:]]*$/ {
+            sub(/[[:space:]]+$/, "", $2); print $2; exit
+        }' /proc/asound/cards)
+    fi
+    [[ -z $card ]] || break
+    sleep 0.1
+done
+if [[ -z $card ]]; then
+    log "UAC2Gadget ALSA card did not appear within 3 seconds"
+    exit 1
+fi
+
+mkfifo -- "$fifo"
+log "feeding plughw:$card,0 at $rate Hz mono $format"
+while [[ -f $pidfile ]]; do
+    # Use a FIFO so either child's exit can be detected and its peer reaped.
+    # Filter high-rate DSP telemetry; preserve diagnostics.
+    "$dsp" --mode auto --stream-rate "$rate" --stream-stdout --stream-bits "$bits" \
+        >"$fifo" 2> >(grep -v '^{"scene":' >&2) &
+    dsp_pid=$!
+    /usr/bin/aplay -q -D "plughw:$card,0" -t raw -f "$format" -r "$rate" -c 1 <"$fifo" &
+    player_pid=$!
+    status=0
+    wait -n "$dsp_pid" "$player_pid" 2>/dev/null || status=$?
+    stop_pipeline
+    [[ -f $pidfile ]] || break
+    log "PCM pipeline ended (status $status); retrying in 1 second"
+    sleep 1
+done

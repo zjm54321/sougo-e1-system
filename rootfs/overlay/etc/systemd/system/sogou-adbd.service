@@ -1,0 +1,11 @@
+[Unit]
+StartLimitIntervalSec=120
+StartLimitBurst=5
+Description=Optional Sogou E1 FunctionFS ADB daemon
+After=local-fs.target
+
+[Service]
+MemoryMax=32M
+ExecStart=/usr/local/sbin/sogou-adbd
+Restart=on-failure
+RestartSec=2

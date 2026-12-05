@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "total_sectors": 60620800,
+  "description": "Debian 13 v3 RAUC A/B: preserve stock IDB and trust",
+  "ddr": "../rk3308_471_ddr_stock_v129.bin",
+  "usbplug": "../rk3308_472_usbplug_nolimit.bin",
+  "build_gpt": false,
+  "entries": [
+    {
+      "name": "uboot",
+      "kind": "partition",
+      "image": "../images/uboot.img",
+      "start_lba": 8192,
+      "max_sectors": 4096,
+      "sha256": "751deb28867037ce03e21d5c786cd1eb3bc1221f5e550e39a027cf409a20c5c0"
+    },
+    {
+      "name": "misc",
+      "kind": "partition",
+      "image": "../images/misc.img",
+      "start_lba": 16384,
+      "max_sectors": 2048,
+      "sha256": "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
+    },
+    {
+      "name": "uboot_env",
+      "kind": "partition",
+      "image": "../images/uboot_env.img",
+      "start_lba": 18432,
+      "max_sectors": 2048,
+      "sha256": "8fb5632e7030ed1c9a50c27d2c6d93742329fc6589f136540e6dba8de8dc68b7"
+    },
+    {
+      "name": "resource",
+      "kind": "partition",
+      "image": "../images/resource.img",
+      "start_lba": 20480,
+      "max_sectors": 8192,
+      "sha256": "5c5d5ef2bb3d0029fbb90345fd55723f4bab934196af957edcafff7da1e7d2fd"
+    },
+    {
+      "name": "boot_a",
+      "kind": "partition",
+      "image": "../images/boot_slot.img",
+      "start_lba": 28672,
+      "max_sectors": 65536,
+      "sha256": "8d2a93dc79bd2648848f7bad473189b5f1c8465fa5e5ba9f5cd3f5619fc58fe8"
+    },
+    {
+      "name": "boot_b",
+      "kind": "partition",
+      "image": "../images/boot_slot_b.img",
+      "start_lba": 94208,
+      "max_sectors": 65536,
+      "sha256": "fe6e88bc5cd20281561a8eb35bced757815654d67a7a7b7ecfbc29ed851f68a1"
+    },
+    {
+      "name": "oem",
+      "kind": "partition",
+      "image": "../images/oem.img",
+      "start_lba": 159744,
+      "max_sectors": 131072,
+      "sha256": "54d1027a41a22d0fd11cdc5f87d25fe8dc3371a180570720c34f99b48c8f7e37"
+    },
+    {
+      "name": "log",
+      "kind": "partition",
+      "image": "../images/log.img",
+      "start_lba": 290816,
+      "max_sectors": 8192,
+      "sha256": "bb9f8df61474d25e71fa00722318cd387396ca1736605e1248821cc0de3d3af8"
+    },
+    {
+      "name": "rootfs_a",
+      "kind": "partition",
+      "image": "../images/rootfs_a.img",
+      "start_lba": 299008,
+      "max_sectors": 4194304,
+      "sha256": "af4b56bf64d9205579070bacfb6857d33377addb9b0ba78f112e84f397e1165a"
+    },
+    {
+      "name": "data",
+      "kind": "partition",
+      "image": "../images/data.img",
+      "start_lba": 8687616,
+      "max_sectors": 51933151,
+      "sha256": "feb26d0e890b38bb67bff4aaec4d62e9b0473824321392a840087de556756510"
+    },
+    {
+      "name": "backup_gpt",
+      "kind": "gpt_backup",
+      "image": "../generated/gpt_ab_backup.bin",
+      "start_lba": 60620767,
+      "sectors": 33,
+      "sha256": "a2f34ea29520616c36a07580b8abf05c0cff232ae3da1f73b562022b99a4bb98"
+    },
+    {
+      "name": "primary_gpt",
+      "kind": "gpt_primary",
+      "image": "../generated/gpt_ab_primary.bin",
+      "start_lba": 0,
+      "sectors": 34,
+      "sha256": "a0d3159f6065b96c56dde735fe52b52b98bdc0740cb67e6914ed111a9ab8bacd"
+    }
+  ],
+  "warnings": [
+    "Repartitions eMMC and overwrites stock user data. Stock sdcard was NOT backed up.",
+    "Initial flash seeds rootfs A only; boot B is populated but rootfs B becomes valid only after the first signed RAUC install.",
+    "Never write stock IDB LBA 34..0x1FFF or trust LBA 0x3000..0x3FFF.",
+    "data.img is a factory seed, not an OTA payload: reflashing it erases persistent SSH/network/home/files."
+  ]
+}

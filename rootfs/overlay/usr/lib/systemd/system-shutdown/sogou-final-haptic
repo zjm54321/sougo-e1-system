@@ -1,0 +1,11 @@
+#!/bin/sh
+# Runs at the very final stage of systemd-shutdown right before PMIC poweroff/reboot.
+# Turns off all LEDs cleanly and fires one crisp 95ms completion vibration on GPIO0_C0 / gpio-vibrator.
+for led in /sys/class/leds/*; do
+    [ -w "$led/trigger" ] && printf 'none\n' > "$led/trigger" 2>/dev/null || true
+    [ -w "$led/brightness" ] && printf '0\n' > "$led/brightness" 2>/dev/null || true
+done
+if [ -x /usr/local/sbin/sogou-led-haptic ]; then
+    /usr/local/sbin/sogou-led-haptic haptic final >/dev/null 2>&1 || true
+fi
+exit 0

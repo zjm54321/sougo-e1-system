@@ -1,0 +1,636 @@
+diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
+--- a/drivers/power/charge_animation.c
++++ b/drivers/power/charge_animation.c
+@@ -10,6 +10,7 @@
+ #include <console.h>
+ #include <dm.h>
+ #include <errno.h>
++#include <i2c.h>
+ #include <key.h>
+ #include <led.h>
+ #include <rtc.h>
+@@ -49,6 +50,12 @@
+ 	int period;	/* ms */
+ };
+ 
++enum aw_charge_state {
++	AW_CHARGE_OFF,
++	AW_CHARGE_AMBER,
++	AW_CHARGE_FULL,
++};
++
+ struct charge_animation_priv {
+ 	struct udevice *pmic;
+ 	struct udevice *fg;
+@@ -58,14 +65,26 @@
+ 	struct udevice *led_charging;
+ 	struct udevice *led_full;
+ #endif
++	bool sogou_e1;
++	struct udevice *aw_led;
++	int aw_id;
++	enum aw_charge_state aw_state;
+ 	const struct charge_image *image;
+ 	int image_num;
++	int initial_soc;
+ 
+ 	int auto_wakeup_key_state;
+ 	ulong auto_screen_off_timeout;	/* ms */
+ 	ulong suspend_delay_timeout;	/* ms */
+ };
+ 
++static bool charge_entered;
++
++bool charge_animation_entered(void)
++{
++	return charge_entered;
++}
++
+ /*
+  * IF you want to use your own charge images, please:
+  *
+@@ -82,6 +101,16 @@
+ 	{ .name = "battery_fail.bmp", .soc = -1, .period = 1000 },
+ };
+ 
++static int charge_start_frame(const struct charge_image *frames, int count, int soc)
++{
++	int i = IMAGE_SOC_100_IDX(count);
++
++	while (i > 0 && soc < frames[i].soc)
++		i--;
++
++	return i;
++}
++
+ static int regulators_parse_assigned_mem_state(struct udevice *dev)
+ {
+ 	struct charge_animation_pdata *pdata = dev_get_platdata(dev);
+@@ -222,6 +251,13 @@
+ 	pdata->auto_off_screen_interval =
+ 		dev_read_u32_default(dev, "rockchip,auto-off-screen-interval", 15);
+ 
++	if (of_machine_is_compatible("sogou,e1-rk3308b")) {
++		pdata->uboot_charge = 1;
++		pdata->auto_exit_charge = 0;
++		pdata->auto_wakeup_screen_invert = 0;
++		pdata->auto_off_screen_interval = 10;
++	}
++
+ 	if (pdata->screen_on_voltage > pdata->exit_charge_voltage)
+ 		pdata->screen_on_voltage = pdata->exit_charge_voltage;
+ 
+@@ -250,7 +286,7 @@
+ 	u32 event;
+ 
+ #ifdef CONFIG_DM_RTC
+-	if (priv->rtc && rtc_alarm_trigger(priv->rtc)) {
++	if (priv->rtc && rtc_alarm_trigger(priv->rtc) && !priv->sogou_e1) {
+ 		printf("rtc alarm trigger...\n");
+ 		return KEY_PRESS_LONG_DOWN;
+ 	}
+@@ -276,7 +312,7 @@
+ 	/* auto screen off (while not enable auto screen invert) ? */
+ 	if (!pdata->auto_wakeup_screen_invert &&
+ 	    pdata->auto_off_screen_interval) {
+-		if (priv->auto_screen_off_timeout &&
++		if (event == KEY_PRESS_NONE && priv->auto_screen_off_timeout &&
+ 		    get_timer(priv->auto_screen_off_timeout) >
+ 		    pdata->auto_off_screen_interval * 1000) {	/* 1000ms */
+ 			event = KEY_PRESS_DOWN;
+@@ -420,13 +456,124 @@
+ static void charge_show_logo(void) {}
+ #endif
+ 
+-#ifdef CONFIG_LED
++struct aw_reg {
++	u8 reg;
++	u8 val;
++};
++
++/*
++ * AW2015 (ID 0x31) has its own map and an explicit pattern trigger.
++ * The E1's stock AW2013-compatible variant (ID 0x09, also accepted by
++ * Linux's leds-aw2013) starts its pattern when the channels are enabled.
++ */
++static int sogou_aw_charge_led(struct charge_animation_priv *priv,
++			       enum aw_charge_state state)
++{
++	static const struct aw_reg aw2015_amber[] = {
++		{ 0x03, 0x01 },				/* global current limit */
++		{ 0x04, 0x01 }, { 0x05, 0x01 },		/* R/G pattern mode */
++		{ 0x10, 0x78 }, { 0x11, 0x27 },		/* amber current ratio */
++		{ 0x1c, 0xff }, { 0x1d, 0xff },
++		{ 0x30, 0x41 }, { 0x31, 0x43 },		/* rise/hold, fall/off */
++		{ 0x35, 0x41 }, { 0x36, 0x43 },
++		{ 0x07, 0x03 }, { 0x09, 0x03 },		/* enable, run R/G */
++	};
++	static const struct aw_reg aw2015_green[] = {
++		{ 0x03, 0x01 }, { 0x05, 0x00 }, { 0x06, 0x00 },
++		{ 0x11, 0x38 }, { 0x12, 0x0e },		/* G/B, static emerald */
++		{ 0x1d, 0xff }, { 0x1e, 0xff }, { 0x07, 0x06 },
++	};
++	static const struct aw_reg aw2013_amber[] = {
++		{ 0x31, 0x11 }, { 0x32, 0x11 },		/* pattern, 5 mA max */
++		{ 0x34, 0x78 }, { 0x35, 0x27 },
++		{ 0x37, 0x31 }, { 0x38, 0x33 },
++		{ 0x3a, 0x31 }, { 0x3b, 0x33 },
++		{ 0x30, 0x03 },
++	};
++	static const struct aw_reg aw2013_green[] = {
++		{ 0x32, 0x01 }, { 0x33, 0x01 },
++		{ 0x35, 0x38 }, { 0x36, 0x0e }, { 0x30, 0x06 },
++	};
++	const struct aw_reg *seq;
++	struct udevice *chip = priv->aw_led;
++	int count, i, id, ret;
++
++	if (priv->aw_state == state)
++		return 0;
++
++	if (!chip) {
++		ret = i2c_get_chip_for_busnum(2, 0x45, 1, &chip);
++		if (ret)
++			return ret;
++		id = dm_i2c_reg_read(chip, 0x00);
++		if (id < 0)
++			return id;
++		if (id != 0x31 && id != 0x09 && id != 0x33)
++			return -ENODEV;
++		priv->aw_id = id;
++		priv->aw_led = chip;
++	}
++
++	if (state == AW_CHARGE_OFF) {
++		ret = dm_i2c_reg_write(chip, 0x01, 0);
++		if (!ret)
++			priv->aw_state = AW_CHARGE_OFF;
++		return ret;
++	}
++
++	ret = dm_i2c_reg_write(chip, 0x00, 0x55);
++	if (ret)
++		return ret;
++	priv->aw_state = AW_CHARGE_OFF;
++	mdelay(1);
++	ret = dm_i2c_reg_write(chip, 0x01, 0x01);
++	if (ret)
++		return ret;
++
++	if (priv->aw_id == 0x31) {
++		seq = state == AW_CHARGE_FULL ? aw2015_green : aw2015_amber;
++		count = state == AW_CHARGE_FULL ? ARRAY_SIZE(aw2015_green) :
++						 ARRAY_SIZE(aw2015_amber);
++	} else {
++		seq = state == AW_CHARGE_FULL ? aw2013_green : aw2013_amber;
++		count = state == AW_CHARGE_FULL ? ARRAY_SIZE(aw2013_green) :
++						 ARRAY_SIZE(aw2013_amber);
++	}
++
++	for (i = 0; i < count; i++) {
++		ret = dm_i2c_reg_write(chip, seq[i].reg, seq[i].val);
++		if (ret) {
++			dm_i2c_reg_write(chip, 0x01, 0);
++			return ret;
++		}
++	}
++
++	priv->aw_state = state;
++	return 0;
++}
++
+ static int leds_update(struct udevice *dev, int soc)
+ {
+ 	struct charge_animation_priv *priv = dev_get_priv(dev);
++#ifdef CONFIG_LED
+ 	static int old_soc = -1;
+-	int ret, ledst;
++	int ledst;
++#endif
++	int ret;
++
++	if (priv->sogou_e1) {
++		enum aw_charge_state state = soc >= 90 ? AW_CHARGE_FULL :
++							 AW_CHARGE_AMBER;
++
++		if (soc < 0)
++			state = AW_CHARGE_OFF;
++		ret = sogou_aw_charge_led(priv, state);
++		if (ret)
++			debug("AW charge LED: %d (state %d)\n", ret, state);
++		return ret;
++	}
+ 
++#ifdef CONFIG_LED
+ 	if (old_soc == soc)
+ 		return 0;
+ 
+@@ -451,11 +598,9 @@
+ 		}
+ 	}
+ 
++#endif
+ 	return 0;
+ }
+-#else
+-static int leds_update(struct udevice *dev, int soc) { return 0; }
+-#endif
+ 
+ static int fg_charger_get_chrg_online(struct udevice *dev)
+ {
+@@ -473,6 +618,9 @@
+ 	struct udevice *pmic = priv->pmic;
+ 	struct udevice *fg = priv->fg;
+ 
++	if (priv->sogou_e1)
++		leds_update(dev, -1);
++
+ 	/*
+ 	 * Call the fuel/charge again to update something specific
+ 	 * before shutdown. This fix a scene:
+@@ -499,7 +647,7 @@
+ 	struct charge_animation_pdata *pdata = dev_get_platdata(dev);
+ 	struct charge_animation_priv *priv = dev_get_priv(dev);
+ 	struct udevice *fg = priv->fg;
+-	int voltage, soc, charging = 1;
++	int voltage, soc, minimum, charging = 1;
+ 	int first_poll_fg = 1;
+ 	static int timer_initialized;
+ 
+@@ -507,7 +655,12 @@
+ 	if (voltage < 0)
+ 		return -EINVAL;
+ 
+-	while (voltage < pdata->low_power_voltage + 50) {
++	minimum = pdata->low_power_voltage + 50;
++	if (priv->sogou_e1 && pdata->uboot_charge &&
++	    voltage < minimum && fg_charger_get_chrg_online(dev) > 0)
++		minimum = min(minimum, pdata->screen_on_voltage + 50);
++
++	while (voltage < minimum) {
+ 		if (!first_poll_fg)
+ 			mdelay(FUEL_GAUGE_POLL_MS);
+ 
+@@ -521,6 +674,7 @@
+ 			sys_shutdown(dev);
+ 			continue;
+ 		}
++		charge_entered = true;
+ 
+ 		/* Enable auto wakeup */
+ 		if (!timer_initialized) {
+@@ -554,7 +708,7 @@
+ 			continue;
+ 		}
+ 
+-		if (ctrlc()) {
++		if (ctrlc() && !priv->sogou_e1) {
+ 			printf("Extrem low charge: exit by ctrl+c\n");
+ 			break;
+ 		}
+@@ -580,7 +734,7 @@
+ 	ulong ms = 0, sec = 0;
+ 	int start_idx = 0, show_idx = -1, old_show_idx = IMAGE_RECALC_IDX;
+ 	int soc, voltage, current, key_state;
+-	int i, charging = 1, ret;
++	int charging = 1, ret;
+ 	int boot_mode;
+ 	int first_poll_fg = 1;
+ 	bool lp_shutdown = false;
+@@ -609,18 +763,18 @@
+ 	}
+ 
+ 	/* If there is preboot command, exit */
+-	if (preboot && !strstr(preboot, "dvfs")) {
++	if (preboot && !strstr(preboot, "dvfs") && !priv->sogou_e1) {
+ 		printf("Exit charge: due to preboot cmd '%s'\n", preboot);
+-		return 0;
++		goto out;
+ 	}
+ 
+ 	/* Not valid charge mode, exit */
+ #ifdef CONFIG_RKIMG_BOOTLOADER
+ 	boot_mode = rockchip_get_boot_mode();
+ 	if ((boot_mode != BOOT_MODE_CHARGING) &&
+-	    (boot_mode != BOOT_MODE_UNDEFINE)) {
++	    (priv->sogou_e1 || boot_mode != BOOT_MODE_UNDEFINE)) {
+ 		printf("Exit charge: due to boot mode\n");
+-		return 0;
++		goto out;
+ 	}
+ #endif
+ 	/* No charger online + low power? shutdown */
+@@ -650,7 +804,7 @@
+ 	/* No charger online, exit */
+ 	if (charging <= 0) {
+ 		printf("Exit charge: due to charger offline\n");
+-		return 0;
++		goto out;
+ 	}
+ 
+ 	/* Enter android charge, set property for kernel */
+@@ -662,20 +816,30 @@
+ 	/* Not enable U-Boot charge, exit */
+ 	if (!pdata->uboot_charge) {
+ 		printf("Exit charge: due to not enable uboot charge\n");
+-		return 0;
++		goto out;
+ 	}
+ 
+ 	voltage = fuel_gauge_get_voltage(fg);
+ 	if (voltage < 0) {
+ 		printf("get voltage failed: %d\n", voltage);
++		if (priv->sogou_e1)
++			leds_update(dev, -1);
+ 		return -EINVAL;
+ 	}
+ 
++	charge_entered = true;
++
+ 	/* If low power, turn off screen */
+ 	if (voltage <= pdata->screen_on_voltage + 50) {
+ 		screen_on = false;
+ 		ever_lowpower_screen_off = true;
+ 		charge_show_bmp(NULL);
++	} else if (priv->sogou_e1) {
++		/* Put up a battery frame before fuel-gauge/LED/key polling. */
++		old_show_idx = charge_start_frame(image, image_num,
++						priv->initial_soc >= 90 ? 100 :
++						priv->initial_soc);
++		charge_show_bmp(image[old_show_idx].name);
+ 	}
+ 
+ 	/* Auto wakeup */
+@@ -735,6 +899,7 @@
+ 
+ 			local_irq_disable();
+ #endif
++			local_irq_enable();
+ 			sys_shutdown(dev);
+ 			continue;
+ 		}
+@@ -745,23 +910,27 @@
+ 		soc = fuel_gauge_update_get_soc(fg);
+ 		if (soc < 0 || soc > 100) {
+ 			printf("get soc failed: %d\n", soc);
++			local_irq_enable();
+ 			continue;
+ 		}
+ 
+ 		voltage = fuel_gauge_get_voltage(fg);
+ 		if (voltage < 0) {
+ 			printf("get voltage failed: %d\n", voltage);
++			local_irq_enable();
+ 			continue;
+ 		}
+ 
+ 		current = fuel_gauge_get_current(fg);
+ 		if (current == -ENOSYS) {
+ 			printf("get current failed: %d\n", current);
++			local_irq_enable();
+ 			continue;
+ 		}
+ 
+ 		first_poll_fg = 0;
+ 		local_irq_enable();
++		leds_update(dev, soc);
+ 
+ 		if (pdata->auto_exit_charge) {
+ 			/* Is able to boot now ? */
+@@ -794,9 +963,6 @@
+ 			       current, charging, screen_on);
+ 		}
+ 
+-		/* Update leds */
+-		leds_update(dev, soc);
+-
+ 		/*
+ 		 * If ever lowpower screen off, force screen_on=false, which
+ 		 * means key event can't modify screen_on, only voltage higher
+@@ -824,18 +990,9 @@
+ 		 * that calculate by current soc.
+ 		 */
+ 		if (show_idx == IMAGE_RECALC_IDX) {
+-			for (i = 0; i < IMAGE_SOC_100_IDX(image_num); i++) {
+-				/* Find out which image we start to show */
+-				if ((soc >= image[i].soc) && (soc < image[i + 1].soc)) {
+-					start_idx = i;
+-					break;
+-				}
+-
+-				if (soc >= 100) {
+-					start_idx = IMAGE_SOC_100_IDX(image_num);
+-					break;
+-				}
+-			}
++			start_idx = charge_start_frame(image, image_num,
++						      priv->sogou_e1 && soc >= 90 ?
++						      100 : soc);
+ 
+ 			debug("%s: show_idx=%d, screen_on=%d\n",
+ 			      __func__, show_idx, screen_on);
+@@ -879,7 +1036,7 @@
+ 		 * If battery capacity is charged to 100%, exit charging
+ 		 * animation and boot android system.
+ 		 */
+-		if (soc >= 100) {
++		if (soc >= 100 && !priv->sogou_e1) {
+ 			int ret;
+ 			int logo_type = EBOOK_LOGO_CHARGING_5;
+ 
+@@ -996,8 +1153,12 @@
+ 			}
+ 
+ 			/* Success exit charging */
++			if (priv->sogou_e1) {
++				/* setup_boot_mode() runs after charge_display(). */
++				env_set("reboot_mode", "normal");
++				env_set("preboot", NULL);
++			}
+ 			printf("Exit charge animation...\n");
+-			charge_show_logo();
+ 			break;
+ 		} else {
+ 			/* Do nothing */
+@@ -1006,9 +1167,7 @@
+ 		debug("step5 (%d)... \n", screen_on);
+ 
+ 		/* Step5: Exit by ctrl+c */
+-		if (ctrlc()) {
+-			if (voltage >= pdata->screen_on_voltage)
+-				charge_show_logo();
++		if (ctrlc() && !priv->sogou_e1) {
+ 			printf("Exit charge, due to ctrl+c\n");
+ 			break;
+ 		}
+@@ -1026,6 +1185,16 @@
+ 	printf("charging time total: %lu.%lus, soc=%d%%, vol=%dmv\n",
+ 	       sec, ms, soc, voltage);
+ 
++	if (priv->sogou_e1)
++		leds_update(dev, -1);
++	if (voltage >= pdata->screen_on_voltage)
++		charge_show_logo();
++
++	return 0;
++
++out:
++	if (priv->sogou_e1)
++		leds_update(dev, -1);
+ 	return 0;
+ }
+ 
+@@ -1070,6 +1239,8 @@
+ 	__maybe_unused struct udevice *rk_pm_cfg;
+ 	int ret, soc;
+ 
++	priv->sogou_e1 = of_machine_is_compatible("sogou,e1-rk3308b");
++
+ #ifdef CONFIG_ROCKCHIP_PM_CONFIG
+ 	ret = uclass_get_device_by_driver(UCLASS_MISC,
+ 					  DM_GET_DRIVER(rockchip_pm_config),
+@@ -1123,6 +1294,7 @@
+ 		debug("get soc failed: %d\n", soc);
+ 		return -EINVAL;
+ 	}
++	priv->initial_soc = soc;
+ 
+ 	/* Get leds */
+ #ifdef CONFIG_LED
+diff --git a/include/power/charge_animation.h b/include/power/charge_animation.h
+--- a/include/power/charge_animation.h
++++ b/include/power/charge_animation.h
+@@ -7,6 +7,8 @@
+ #ifndef _CHARGE_ANIMATION_H_
+ #define _CHARGE_ANIMATION_H_
+ 
++bool charge_animation_entered(void);
++
+ struct regulator_mem {
+ 	struct udevice *dev;
+ 	bool enable;
+diff --git a/board/rockchip/evb_rk3308/evb_rk3308.c b/board/rockchip/evb_rk3308/evb_rk3308.c
+--- a/board/rockchip/evb_rk3308/evb_rk3308.c
++++ b/board/rockchip/evb_rk3308/evb_rk3308.c
+@@ -7,6 +7,7 @@
+ #include <common.h>
+ #include <adc.h>
+ #include <asm/io.h>
++#include <power/charge_animation.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -47,6 +48,9 @@
+ 
+ int rk_board_late_init(void)
+ {
++	if (IS_ENABLED(CONFIG_CHARGE_ANIMATION) && charge_animation_entered())
++		return 0;
++
+ 	/* Sogou E1: crisp 180ms phone-style boot haptic in U-Boot right after first-screen logo */
+ 	writel(0x00030000, 0xff000010);
+ 	setbits_le32(0xff220004, (1u << 16));
+diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mode.c
+--- a/arch/arm/mach-rockchip/boot_mode.c
++++ b/arch/arm/mach-rockchip/boot_mode.c
+@@ -9,6 +9,12 @@
+ #include <malloc.h>
+ #include <asm/io.h>
+ #include <asm/arch/boot_mode.h>
++#include <dm.h>
++#include <power/pmic.h>
++#include <power/rk8xx_pmic.h>
++#ifdef CONFIG_ROCKCHIP_RK3308
++#include <asm/arch/cru_rk3308.h>
++#endif
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -56,6 +62,37 @@
+ 	return recovery;
+ }
+ 
++static bool sogou_charger_power_on(void)
++{
++#ifdef CONFIG_ROCKCHIP_RK3308
++	struct rk3308_cru *cru = (void *)0xff500000;
++	struct udevice *pmic;
++	u32 reset_status;
++	int on, vb;
++
++	if (!of_machine_is_compatible("sogou,e1-rk3308b"))
++		return false;
++
++	/*
++	 * ON_SOURCE survives a SoC-only reset. Bits 0/1 of GLB_RST_ST
++	 * report software global resets; bits 2..5 report WDT/TSADC.
++	 * A Linux reboot must not reuse the previous PLUG_IN power-on.
++	 */
++	reset_status = readl(&cru->glb_rst_st) & GENMASK(5, 0);
++	if (uclass_get_device(UCLASS_PMIC, 0, &pmic) ||
++	    !device_is_compatible(pmic, "rockchip,rk816"))
++		return false;
++	on = pmic_reg_read(pmic, RK8XX_ON_SOURCE);
++	vb = pmic_reg_read(pmic, REG_VB_MON);
++	printf("Sogou power-on: on=%#x vb=%#x reset=%#x\n",
++	       on, vb, reset_status);
++
++	return on >= 0 && vb >= 0 && !reset_status &&
++	       (on & BIT(6)) && !(on & BIT(7)) && (vb & BIT(6));
++#endif
++	return false;
++}
++
+ int get_bcb_recovery_msg(void)
+ {
+ 	int bcb_recovery_msg = BCB_MSG_RECOVERY_NONE;
+@@ -175,8 +212,14 @@
+ 	} else {
+ 		switch (reg_boot_mode) {
+ 		case BOOT_NORMAL:
+-			printf("boot mode: normal\n");
+-			boot_mode[PL] = BOOT_MODE_NORMAL;
++			/* BOOT_NORMAL is also the stale, battery-backed clear value. */
++			if (sogou_charger_power_on()) {
++				printf("boot mode: charging (USB power-on)\n");
++				boot_mode[PL] = BOOT_MODE_CHARGING;
++			} else {
++				printf("boot mode: normal\n");
++				boot_mode[PL] = BOOT_MODE_NORMAL;
++			}
+ 			clear_boot_reg = 1;
+ 			break;
+ 		case BOOT_RECOVERY:
+@@ -207,8 +250,13 @@
+ 			boot_mode[PL] = BOOT_MODE_QUIESCENT;
+ 			break;
+ 		default:
+-			printf("boot mode: None\n");
+-			boot_mode[PL] = BOOT_MODE_UNDEFINE;
++			if (sogou_charger_power_on()) {
++				printf("boot mode: charging (USB power-on)\n");
++				boot_mode[PL] = BOOT_MODE_CHARGING;
++			} else {
++				printf("boot mode: None\n");
++				boot_mode[PL] = BOOT_MODE_UNDEFINE;
++			}
+ 		}
+ 	}
+ 
+diff --git a/drivers/power/fuel_gauge/fg_rk816.c b/drivers/power/fuel_gauge/fg_rk816.c
+--- a/drivers/power/fuel_gauge/fg_rk816.c
++++ b/drivers/power/fuel_gauge/fg_rk816.c
+@@ -1456,6 +1456,13 @@
+ {
+ 	struct battery_priv *di = dev_get_priv(dev);
+ 
++	/*
++	 * Cable presence, not charging enable or DP/DM classification. Linux
++	 * may leave CHRG_EN disabled at the E1's battery-health charge cap.
++	 */
++	if (of_machine_is_compatible("sogou,e1-rk3308b"))
++		return !!(rk816_bat_read(di, VB_MON_REG) & PLUG_IN_STS);
++
+ 	return rk816_bat_get_charger_type(di);
+ }
+ 

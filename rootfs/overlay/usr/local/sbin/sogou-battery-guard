@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""RK816 charge cap, stepped charging and two-sample shutdown protection."""
+
+import argparse
+import json
+import logging
+import subprocess
+import time
+from pathlib import Path
+
+DEFAULTS = {
+    "charge_limit_pct": 90, "hysteresis_pct": 5, "smooth_charge": True,
+    "low_power_pct": 15, "critical_shutdown_pct": 3, "critical_voltage_mv": 3450,
+}
+
+
+def load_config(path: Path | None) -> dict:
+    """Reload policy on each sample so UI changes take effect without restart."""
+    if path is None:
+        override = Path("/var/lib/sogou/battery.json")
+        path = override if override.exists() else Path("/etc/sogou/battery.json")
+    config = DEFAULTS | json.loads(path.read_text())
+    if config["charge_limit_pct"] not in (80, 90, 98, 100):
+        raise ValueError("charge_limit_pct must be 80, 90, 98 or 100")
+    for name in ("hysteresis_pct", "low_power_pct", "critical_shutdown_pct"):
+        if type(config[name]) is not int or not 0 <= config[name] <= 100:
+            raise ValueError(f"{name} must be an integer percentage")
+    if not 0 < config["hysteresis_pct"] < config["charge_limit_pct"]:
+        raise ValueError("hysteresis_pct must be positive and below the charge limit")
+    if type(config["smooth_charge"]) is not bool:
+        raise ValueError("smooth_charge must be a boolean")
+    if not 0 <= config["critical_shutdown_pct"] <= config["low_power_pct"] <= 100:
+        raise ValueError("critical_shutdown_pct must not exceed low_power_pct")
+    if type(config["critical_voltage_mv"]) is not int or config["critical_voltage_mv"] <= 0:
+        raise ValueError("critical_voltage_mv must be a positive integer")
+    return config
+
+
+class BatteryGuard:
+    """Keep hysteresis and consecutive critical samples between poll cycles."""
+
+    def __init__(self, sysfs: Path, run_dir: Path, dry_run: bool = False) -> None:
+        self.sysfs = sysfs
+        self.run_dir = run_dir
+        self.dry_run = dry_run
+        self.capped = False
+        self.critical_samples = 0
+        self.shutdown_requested = False
+        self.saved_controls = {}
+        if not dry_run:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                previous = json.loads((run_dir / "battery_guard_state.json").read_text())
+                self.capped = bool(previous.get("charge_capped", False))
+                self.saved_controls = previous.get("saved_controls", {})
+            except (OSError, ValueError):
+                pass
+
+    def write(self, path: Path, value: int | str, actions: list, errors: list) -> None:
+        """Record all requested hardware writes, including in dry-run mode."""
+        actions.append({"path": str(path), "value": str(value)})
+        if self.dry_run:
+            return
+        try:
+            # Sysfs attributes do not support atomic rename.
+            path.write_text(f"{value}\n")
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+
+    def update_led(self, state: str, actions: list, errors: list) -> None:
+        """Leave activity and sleep ownership checks to the serialized LED helper."""
+        command = ["/usr/local/sbin/sogou-led-haptic", "led", state, "--battery"]
+        actions.append({"command": command})
+        if not self.dry_run and self.sysfs == Path("/sys") and self.run_dir == Path("/run/sogou"):
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+                if result.returncode:
+                    errors.append(f"LED {state}: {(result.stderr or result.stdout).strip()}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(f"LED {state}: {exc}")
+
+    def sample(self, config: dict) -> dict:
+        """Read one sample and apply charge, low-power and shutdown policy."""
+        battery = self.sysfs / "class/power_supply/battery"
+        usb = self.sysfs / "class/power_supply/usb"
+        capacity = int((battery / "capacity").read_text())
+        voltage_mv = int((battery / "voltage_now").read_text()) // 1000
+        status = (battery / "status").read_text().strip()
+        temp = int((battery / "temp").read_text())
+        online = bool(int((usb / "online").read_text()))
+        actions, errors = [], []
+        limit = config["charge_limit_pct"]
+        was_capped = self.capped
+        if not online or limit == 100:
+            self.capped = False
+        elif online and capacity >= limit:
+            self.capped = True
+        elif capacity <= limit - config["hysteresis_pct"]:
+            self.capped = False
+
+        current = None
+        if online:
+            if self.capped:
+                current = 0
+            elif config["smooth_charge"] and (status != "Full" or was_capped):
+                current = (
+                    450000 if capacity < 10 or temp > 420 else
+                    1250000 if capacity < 75 else
+                    850000 if capacity < 85 else 450000
+                )
+            elif was_capped:
+                current = 1250000
+            if current is not None:
+                self.write(usb / "input_current_limit", current, actions, errors)
+        elif was_capped:
+            # RK816 driver maps sentinel 1 to CHRG_EN=1 without disabling the
+            # input power path. Restore a cap on unplug, including after restart.
+            current = 1
+            self.write(usb / "input_current_limit", current, actions, errors)
+
+        discharging = status == "Discharging"
+        low_power = discharging and capacity <= config["low_power_pct"]
+        flag = self.run_dir / "low_power_active"
+        if low_power:
+            self.write(flag, "1", actions, errors)
+            for maximum in (self.sysfs / "class/backlight").glob("*/max_brightness"):
+                brightness = maximum.parent / "brightness"
+                try:
+                    ceiling = max(1, int(maximum.read_text()) // 4)
+                    present = int(brightness.read_text())
+                    if present > ceiling:
+                        self.saved_controls.setdefault(str(brightness), str(present))
+                        self.write(brightness, ceiling, actions, errors)
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{brightness}: {exc}")
+            for governor in (self.sysfs / "devices/system/cpu/cpufreq").glob("policy*/scaling_governor"):
+                try:
+                    self.saved_controls.setdefault(str(governor), governor.read_text().strip())
+                    self.write(governor, "powersave", actions, errors)
+                except OSError as exc:
+                    errors.append(f"{governor}: {exc}")
+        else:
+            if not self.dry_run:
+                flag.unlink(missing_ok=True)
+            for path, value in self.saved_controls.items():
+                self.write(Path(path), value, actions, errors)
+            if not errors:
+                self.saved_controls.clear()
+
+        critical = discharging and (
+            capacity <= config["critical_shutdown_pct"]
+            and voltage_mv <= config["critical_voltage_mv"]
+        )
+        self.critical_samples = self.critical_samples + 1 if critical else 0
+        if self.critical_samples >= 2 and not self.shutdown_requested:
+            actions.extend([{"command": ["sync"]}, {"command": ["systemctl", "poweroff"]}])
+            if self.dry_run:
+                self.shutdown_requested = True
+            else:
+                try:
+                    subprocess.run(["sync"], check=True, timeout=30)
+                    subprocess.run(["systemctl", "poweroff"], check=True, timeout=30)
+                    self.shutdown_requested = True
+                except (OSError, subprocess.SubprocessError) as exc:
+                    errors.append(str(exc))
+        led_state = "idle"
+        if online:
+            if status == "Full" or capacity >= limit or self.capped:
+                led_state = "full"
+            elif status == "Charging":
+                led_state = "charging"
+        self.update_led(led_state, actions, errors)
+        state = {
+            "capacity_pct": capacity, "voltage_mv": voltage_mv, "temperature_deci_c": temp,
+            "battery_status": status, "usb_online": online, "charge_limit_pct": limit,
+            "charge_capped": self.capped, "input_current_limit_ua": current,
+            "low_power_active": low_power, "backlight_ceiling_pct": 25 if low_power else 100,
+            "critical_samples": self.critical_samples, "shutdown_requested": self.shutdown_requested,
+            "saved_controls": self.saved_controls.copy(), "actions": actions, "errors": errors,
+            "sample_time": int(time.time()), "dry_run": self.dry_run,
+        }
+        if not self.dry_run:
+            target = self.run_dir / "battery_guard_state.json"
+            temporary = target.with_suffix(".tmp")
+            temporary.write_text(json.dumps(state, sort_keys=True) + "\n")
+            temporary.replace(target)
+        return state
+
+
+def main() -> int:
+    """Run at 15-second intervals; mock roots never touch real hardware."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--sysfs-root", type=Path, default=Path("/sys"))
+    parser.add_argument("--run-dir", type=Path, default=Path("/run/sogou"))
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    guard = BatteryGuard(args.sysfs_root, args.run_dir, args.dry_run)
+    while True:
+        try:
+            state = guard.sample(load_config(args.config))
+            if args.once or args.dry_run:
+                print(json.dumps(state, sort_keys=True))
+            if state["errors"]:
+                logging.error("; ".join(state["errors"]))
+            if args.once:
+                return int(bool(state["errors"]))
+        except (OSError, ValueError, TypeError) as exc:
+            guard.critical_samples = 0
+            logging.error("battery sample failed: %s", exc)
+            if args.once:
+                return 1
+        time.sleep(15)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

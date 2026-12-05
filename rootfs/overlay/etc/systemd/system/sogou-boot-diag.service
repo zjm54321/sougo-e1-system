@@ -1,0 +1,10 @@
+[Unit]
+Description=Capture Sogou E1 hardware diagnostics snapshot
+After=multi-user.target sogou-usb-gadget.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sogou-boot-diag
+
+[Install]
+WantedBy=multi-user.target

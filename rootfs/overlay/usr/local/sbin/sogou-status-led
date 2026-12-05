@@ -1,0 +1,3 @@
+#!/bin/sh
+# Superseded by event-driven sogou-battery-guard + sogou-led-haptic (zero 10 Hz wakeups).
+exit 0

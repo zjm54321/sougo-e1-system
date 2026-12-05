@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "total_sectors": 60620800,
+  "description": "OFFLINE TEST ONLY",
+  "ddr": "../rk3308_471_ddr_stock_v129.bin",
+  "usbplug": "../rk3308_472_usbplug_nolimit.bin",
+  "build_gpt": true,
+  "entries": [
+    {
+      "name": "offline_test",
+      "kind": "partition",
+      "image": "../generated/test_payload.img",
+      "start_lba": 8192,
+      "sectors": 2,
+      "sha256": "c2525d534358baf2020a2560015aa2adbd23d94eeec6455c24092aafdd8cf1b5"
+    },
+    {
+      "name": "backup_gpt",
+      "kind": "gpt_backup",
+      "image": "../generated/debian_backup_gpt.bin",
+      "start_lba": 60620767,
+      "sectors": 33,
+      "sha256": "b71d3eb9844ceb560f35ac18c2ae27914d3084d59229c533ca5f68bb14a2d5a4"
+    },
+    {
+      "name": "primary_gpt",
+      "kind": "gpt_primary",
+      "image": "../generated/debian_primary_gpt.bin",
+      "start_lba": 0,
+      "sectors": 34,
+      "sha256": "d5f1a324719b0fbbe8ce0f47de2d3304c72065c60663828f9e39cbcd46c6ddf6"
+    }
+  ]
+}

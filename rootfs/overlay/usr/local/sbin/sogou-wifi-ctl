@@ -1,0 +1,178 @@
+#!/usr/bin/python3
+"""Control NetworkManager Wi-Fi on wlan0 and emit JSON."""
+
+import argparse
+import json
+import os
+import subprocess
+from collections import defaultdict
+
+IFACE = "wlan0"
+
+
+def nmcli(*args: str, wait: int = 10) -> str:
+    """Run nmcli without shell interpretation or localized output."""
+    try:
+        result = subprocess.run(
+            ["nmcli", "--wait", str(wait), *args],
+            env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, text=True, timeout=wait + 3,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("NetworkManager command timed out") from exc
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"nmcli failed ({result.returncode})")
+    return result.stdout.removesuffix("\n")
+
+
+def fields(line: str) -> list[str]:
+    """Parse an nmcli terse row, including escaped colons and backslashes."""
+    row, field = [], []
+    escaped = False
+    for char in line:
+        if escaped:
+            field.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            row.append("".join(field))
+            field = []
+        else:
+            field.append(char)
+    return [*row, "".join(field)]
+
+
+def rows(columns: str, *args: str, wait: int = 10) -> list[list[str]]:
+    """Read selected columns as terse, escaped rows."""
+    return [fields(line) for line in nmcli("-t", "-e", "yes", "-f", columns, *args, wait=wait).splitlines()]
+
+
+def profile_ssid(uuid: str) -> str:
+    """Read the actual SSID, which may differ from the profile name."""
+    return nmcli("-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid)
+
+
+def saved_profiles() -> dict[str, list[str]]:
+    """Group saved Wi-Fi profiles by SSID."""
+    saved = defaultdict(list)
+    for uuid, kind in rows("UUID,TYPE", "connection", "show"):
+        if kind in ("wifi", "802-11-wireless"):
+            saved[profile_ssid(uuid)].append(uuid)
+    return dict(saved)
+
+
+def wifi_list(rescan: bool) -> list[dict]:
+    """Read access points from wlan0."""
+    result = []
+    for in_use, ssid, signal, security in rows(
+        "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", IFACE,
+        "--rescan", "yes" if rescan else "no", wait=20 if rescan else 10,
+    ):
+        result.append({
+            "ssid": ssid,
+            "signal": int(signal) if signal.isdecimal() else 0,
+            "security": "open" if security in ("", "--") else security,
+            "active": in_use == "*",
+        })
+    return result
+
+
+def scan() -> list[dict]:
+    """Deduplicate visible SSIDs, preferring the active AP, then signal strength."""
+    saved = saved_profiles()
+    networks = {}
+    for ap in wifi_list(rescan=True):
+        ssid = ap["ssid"]
+        if not ssid:
+            continue
+        ap["saved"] = ssid in saved
+        prev = networks.get(ssid)
+        if prev is None or (ap["active"], ap["signal"]) > (prev["active"], prev["signal"]):
+            networks[ssid] = ap
+    return sorted(networks.values(), key=lambda ap: (not ap["active"], -ap["signal"], ap["ssid"].casefold()))
+
+
+def ip_address() -> str | None:
+    """Return the first IPv4 address, or IPv6 on an IPv6-only connection."""
+    addresses = nmcli("-e", "no", "-g", "IP4.ADDRESS,IP6.ADDRESS", "device", "show", IFACE).splitlines()
+    return next((line.split("/", 1)[0] for line in addresses if line and line != "--"), None)
+
+
+def status() -> dict:
+    """Return radio, association, address and signal status."""
+    enabled = nmcli("radio", "wifi") == "enabled"
+    result = {"enabled": enabled, "connected": False, "ssid": None, "ip": None, "signal": None}
+    if enabled:
+        state = nmcli("-g", "GENERAL.STATE", "device", "show", IFACE)
+        if state.partition(" ")[0] == "100":
+            result.update(connected=True, ip=ip_address())
+            active = next((ap for ap in wifi_list(rescan=False) if ap["active"]), None)
+            if active is not None:
+                result.update(ssid=active["ssid"] or None, signal=active["signal"])
+            if result["ssid"] is None:
+                for uuid, device in rows("UUID,DEVICE", "connection", "show", "--active"):
+                    if device == IFACE:
+                        result["ssid"] = profile_ssid(uuid)
+                        break
+    return result
+
+
+def connect(ssid: str, password: str | None) -> dict:
+    """Bring up an existing Wi-Fi profile or connect to a new AP."""
+    profiles = saved_profiles().get(ssid)
+    if profiles:
+        nmcli("connection", "up", "uuid", profiles[0], "ifname", IFACE, wait=35)
+    else:
+        credentials = ("password", password) if password is not None else ()
+        nmcli("device", "wifi", "connect", ssid, "ifname", IFACE, *credentials, wait=35)
+    return {"ok": True, "message": "Connected", "ip": ip_address()}
+
+
+def main() -> int:
+    """Dispatch one CLI command; runtime failures also return JSON."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    commands.add_parser("scan")
+    join = commands.add_parser("connect")
+    join.add_argument("ssid")
+    join.add_argument("password", nargs="?")
+    commands.add_parser("toggle").add_argument("state", choices=("on", "off"))
+    commands.add_parser("disconnect")
+    commands.add_parser("forget").add_argument("ssid")
+    args = parser.parse_args()
+
+    try:
+        match args.command:
+            case "status":
+                result = status()
+            case "scan":
+                result = scan()
+            case "connect":
+                result = connect(args.ssid, args.password)
+            case "toggle":
+                nmcli("radio", "wifi", args.state)
+                result = {"ok": True, "enabled": nmcli("radio", "wifi") == "enabled"}
+            case "disconnect":
+                nmcli("device", "disconnect", IFACE)
+                result = {"ok": True}
+            case "forget":
+                profiles = saved_profiles().get(args.ssid)
+                if not profiles:
+                    raise RuntimeError(f"no saved profile for {args.ssid}")
+                for uuid in profiles:
+                    nmcli("connection", "delete", "uuid", uuid)
+                result = {"ok": True}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except (OSError, RuntimeError) as exc:
+        result = {"ok": False, "message": str(exc)}
+        if args.command == "connect":
+            result["ip"] = None
+        print(json.dumps(result, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

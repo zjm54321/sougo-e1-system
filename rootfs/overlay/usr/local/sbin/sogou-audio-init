@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+if command -v amixer >/dev/null 2>&1; then
+    amixer -c 0 cset name='spk switch' on >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Line Out Playback Volume' 3,3 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='DAC HPMIX Playback Volume' 1,1 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Headphone Playback Switch' on,on >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Headphone Playback Volume' 26,26 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Speaker Switch' on >/dev/null 2>&1 || true
+fi
+# Complete one silent codec power/mute cycle before the UI opens playback.
+dd if=/dev/zero bs=3840 count=1 2>/dev/null | aplay -q -D hw:0,0 -t raw -f S16_LE -c 2 -r 48000 || true

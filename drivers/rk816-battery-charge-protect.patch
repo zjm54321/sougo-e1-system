@@ -1,0 +1,65 @@
+diff --git a/drivers/power/supply/rk816_battery.c b/drivers/power/supply/rk816_battery.c
+index c731bfdc7..b5f80e3c3 100644
+--- a/drivers/power/supply/rk816_battery.c
++++ b/drivers/power/supply/rk816_battery.c
+@@ -1121,10 +1121,38 @@ static int rk816_bat_usb_set_property(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+-		if (val->intval)
++		if (val->intval == 0) {
++			/* Battery-health charge cap: stop charging cell while keeping USB powering VCC_SYS */
++			u8 reg1 = rk816_bat_read(di, RK816_CHRG_CTRL_REG1);
++			reg1 &= ~CHRG_EN;
++			rk816_bat_write(di, RK816_CHRG_CTRL_REG1, reg1);
+ 			rk816_bat_enable_input_current(di);
+-		else
++		} else if (val->intval == 1) {
++			u8 reg1 = rk816_bat_read(di, RK816_CHRG_CTRL_REG1);
++			reg1 |= CHRG_EN;
++			rk816_bat_write(di, RK816_CHRG_CTRL_REG1, reg1);
++			rk816_bat_enable_input_current(di);
++		} else if (val->intval >= 450000) {
++			/* Smooth charging current step in uA (450mA..1500mA) */
++			u8 reg1 = rk816_bat_read(di, RK816_CHRG_CTRL_REG1);
++			u8 sel = INPUT_CUR450MA;
++			int ma = val->intval / 1000;
++			if (ma >= 1500) sel = INPUT_CUR1500MA;
++			else if (ma >= 1250) sel = INPUT_CUR1250MA;
++			else if (ma >= 1000) sel = INPUT_CUR1000MA;
++			else if (ma >= 850) sel = INPUT_CUR850MA;
++			reg1 |= CHRG_EN;
++			rk816_bat_write(di, RK816_CHRG_CTRL_REG1, reg1);
++			rk816_bat_enable_input_current(di);
++			{
++				u8 uctrl = rk816_bat_read(di, RK816_USB_CTRL_REG);
++				uctrl &= ~INPUT_CUR_MSK;
++				uctrl |= sel;
++				rk816_bat_write(di, RK816_USB_CTRL_REG, uctrl);
++			}
++		} else {
+ 			rk816_bat_disable_input_current(di);
++		}
+ 		break;
+ 	default:
+  		return -EINVAL;
+@@ -1575,6 +1603,9 @@ static void rk816_bat_set_chrg_param(struct rk816_battery *di,
+ 
+ 	switch (charger_type) {
+ 	case USB_TYPE_UNKNOWN_CHARGER:
++		/* Restore charging immediately on hardware-detected cable removal. */
++		rk816_bat_set_bits(di, RK816_CHRG_CTRL_REG1,
++				   CHRG_EN, CHRG_EN);
+ 		di->usb_in = 0;
+ 		di->ac_in = 0;
+ 		di->dc_in = 0;
+@@ -1588,6 +1619,9 @@ static void rk816_bat_set_chrg_param(struct rk816_battery *di,
+ 		di->usb_in = 0;
+ 		di->ac_in = 0;
+ 		if (di->dc_in == 0) {
++			/* Do not wait for the userspace charge-cap poll after unplug. */
++			rk816_bat_set_bits(di, RK816_CHRG_CTRL_REG1,
++					   CHRG_EN, CHRG_EN);
+ 			di->prop_status = POWER_SUPPLY_STATUS_DISCHARGING;
+ 			rk816_bat_set_chrg_current(di, di->chrg_cur_sel);
+ 			rk816_bat_set_input_current(di, INPUT_CUR450MA);

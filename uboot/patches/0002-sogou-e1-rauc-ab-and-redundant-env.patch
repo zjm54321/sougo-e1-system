@@ -1,0 +1,79 @@
+diff --git a/include/configs/evb_rk3308.h b/include/configs/evb_rk3308.h
+index d9b1e5a..4d7a101 100644
+--- a/include/configs/evb_rk3308.h
++++ b/include/configs/evb_rk3308.h
+@@ -18,7 +18,7 @@
+ 
+ #ifndef CONFIG_SPL_BUILD
+ #undef CONFIG_BOOTCOMMAND
+-#define CONFIG_BOOTCOMMAND RKIMG_BOOTCOMMAND
++#define CONFIG_BOOTCOMMAND "run rauc_boot"
+ #endif
+ 
+ #endif
+diff --git a/include/configs/rk3308_common.h b/include/configs/rk3308_common.h
+index 2b6c2ea..9a5f110 100644
+--- a/include/configs/rk3308_common.h
++++ b/include/configs/rk3308_common.h
+@@ -61,6 +61,16 @@
+ /* usb mass storage */
+ #define CONFIG_USB_FUNCTION_MASS_STORAGE
+ #define CONFIG_ROCKUSB_G_DNL_PID        0x330d
++
++/* Sogou E1 RAUC A/B redundant MMC environment in uboot_env (LBA 0x4800) */
++#ifndef CONFIG_SYS_MMC_ENV_DEV
++#define CONFIG_SYS_MMC_ENV_DEV		0
++#endif
++#undef CONFIG_ENV_OFFSET
++#define CONFIG_ENV_OFFSET		0x900000
++#define CONFIG_ENV_OFFSET_REDUND	0x908000
++#define CONFIG_ENV_SIZE_REDUND		CONFIG_ENV_SIZE
++#define CONFIG_SYS_REDUNDAND_ENVIRONMENT
+ 
+ #ifdef CONFIG_ARM64
+ #define ENV_MEM_LAYOUT_SETTINGS \
+@@ -82,9 +92,44 @@
+ 	"ramdisk_addr_r=0x02900000\0"
+ #endif
+ 
++#define SOGOU_RAUC_ENV_SETTINGS \
++	"BOOT_ORDER=A B\0" \
++	"BOOT_A_LEFT=3\0" \
++	"BOOT_B_LEFT=3\0" \
++	"rauc_boot=if test -z \"${BOOT_ORDER}\"; then setenv BOOT_ORDER \"A B\"; fi; " \
++	"if test -z \"${BOOT_A_LEFT}\"; then setenv BOOT_A_LEFT 3; fi; " \
++	"if test -z \"${BOOT_B_LEFT}\"; then setenv BOOT_B_LEFT 3; fi; " \
++	"setenv rauc_slot; setenv rauc_bootpart; setenv root_partuuid; setenv rauc_left; " \
++	"for BOOT_SLOT in ${BOOT_ORDER}; do " \
++	"if test \"${BOOT_SLOT}\" = \"A\"; then " \
++	"setenv rauc_left ${BOOT_A_LEFT}; setenv rauc_bootpart 6; " \
++	"setenv root_partuuid b5a86557-525d-4b47-9535-c704f7e32a6a; " \
++	"elif test \"${BOOT_SLOT}\" = \"B\"; then " \
++	"setenv rauc_left ${BOOT_B_LEFT}; setenv rauc_bootpart 7; " \
++	"setenv root_partuuid b5a86557-525d-4b47-9535-c704f7e32a6b; " \
++	"else setenv rauc_left 0; fi; " \
++	"if test \"${rauc_left}\" = \"3\" || test \"${rauc_left}\" = \"2\" || test \"${rauc_left}\" = \"1\"; then " \
++	"setenv rauc_slot ${BOOT_SLOT}; " \
++	"if test \"${sogou_mode}\" != \"minimal\"; then " \
++	"if test \"${rauc_left}\" = \"3\"; then setenv BOOT_${BOOT_SLOT}_LEFT 2; " \
++	"elif test \"${rauc_left}\" = \"2\"; then setenv BOOT_${BOOT_SLOT}_LEFT 1; " \
++	"else setenv BOOT_${BOOT_SLOT}_LEFT 0; fi; setenv rauc_left; saveenv; fi; " \
++	"echo \"RAUC: booting slot ${rauc_slot} from mmc 0:${rauc_bootpart}\"; " \
++	"if ext4load mmc 0:${rauc_bootpart} 0x00800000 /Image && ext4load mmc 0:${rauc_bootpart} 0x01f00000 /rk3308-sogou-e1.dtb; then " \
++	"setenv bootargs \"earlycon=uart8250,mmio32,0xff0c0000 console=ttyFIQ0 quiet loglevel=3 vt.global_cursor_default=0 pstore_blk.blkdev=PARTUUID=6c6f6700-0000-4b53-8000-1d2800000001 root=PARTUUID=${root_partuuid} rw rootwait snd_aloop.index=7 rauc.slot=${rauc_slot}\"; " \
++	"if test \"${sogou_mode}\" = \"minimal\"; then setenv bootargs \"${bootargs} init=/opt/sogou/sogou-minimal maxcpus=1\"; fi; " \
++	"booti 0x00800000 - 0x01f00000; fi; " \
++	"echo \"RAUC: slot ${rauc_slot} failed\"; " \
++	"if test \"${sogou_mode}\" != \"minimal\"; then reset; fi; " \
++	"fi; done; " \
++	"if test \"${sogou_mode}\" = \"minimal\"; then echo \"RAUC: no bootable slot for Minimal Mode\"; " \
++	"else echo \"RAUC: no valid slot left, resetting defaults\"; " \
++	"setenv BOOT_ORDER \"A B\"; setenv BOOT_A_LEFT 3; setenv BOOT_B_LEFT 3; setenv rauc_left; saveenv; reset; fi\0"
++
+ #include <config_distro_bootcmd.h>
+ #define CONFIG_EXTRA_ENV_SETTINGS \
+ 	ENV_MEM_LAYOUT_SETTINGS \
++	SOGOU_RAUC_ENV_SETTINGS \
+ 	"partitions=" PARTS_DEFAULT \
+ 	ROCKCHIP_DEVICE_SETTINGS \
+ 	RKIMG_DET_BOOTDEV \

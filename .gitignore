@@ -1,0 +1,24 @@
+keys/*.key.pem
+keys/*private*
+*.key
+*.nmconnection
+out/
+build/
+*.img
+*.raucb
+*.tar.zst
+*.zip
+__pycache__/
+.slim/
+*.log
+!keys/rauc-ca.cert.pem
+# Generated host executables, DSP fixtures and diagnostics are not source inputs.
+dsp/sogou-audio-dsp-host
+dsp/test-latency-host
+dsp/.verify-*/
+dsp/validation-report.json
+flasher/validation/
+flasher/generated/
+flasher/stock_backup/
+flasher/*.exe
+AB_BUILD_REPORT.md

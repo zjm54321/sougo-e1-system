@@ -1,0 +1,50 @@
+diff --git a/cmd/rockusb.c b/cmd/rockusb.c
+--- a/cmd/rockusb.c
++++ b/cmd/rockusb.c
+@@ -17,6 +17,9 @@
+ #include <rockusb.h>
+ #include <asm/io.h>
+ #include <asm/arch/mos.h>
++#ifdef CONFIG_DRM_ROCKCHIP
++#include <video_rockchip.h>
++#endif
+ #include <asm/arch/rockchip_smccc.h>
+ 
+ static struct rockusb rkusb;
+@@ -247,6 +250,10 @@ static int do_rkusb(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
+ 	setbits_le32(0xff220004, (1u << 16) | (1u << 7));
+ #endif
+ 
++#ifdef CONFIG_DRM_ROCKCHIP
++	/* Best effort: missing/failed logos must not abort Rockusb. */
++	rockchip_show_bmp("logo_loader.bmp");
++#endif
+ #if defined(CONFIG_MOS_SUPPORT) && !defined(CONFIG_MOS_SECONDARY)
+ 	mos_set_boot_stage(MOS_BS_UBOOT_DOWNLOAD);
+ #endif
+diff --git a/board/rockchip/evb_rk3308/evb_rk3308.c b/board/rockchip/evb_rk3308/evb_rk3308.c
+--- a/board/rockchip/evb_rk3308/evb_rk3308.c
++++ b/board/rockchip/evb_rk3308/evb_rk3308.c
+@@ -6,6 +6,7 @@
+ 
+ #include <common.h>
+ #include <adc.h>
++#include <asm/io.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -43,3 +44,14 @@ int rockchip_dnl_key_pressed(void)
+ 	else
+ 		return false;
+ }
++
++int rk_board_late_init(void)
++{
++	/* Sogou E1: crisp 180ms phone-style boot haptic in U-Boot right after first-screen logo */
++	writel(0x00030000, 0xff000010);
++	setbits_le32(0xff220004, (1u << 16));
++	setbits_le32(0xff220000, (1u << 16));
++	mdelay(180);
++	clrbits_le32(0xff220000, (1u << 16));
++	return 0;
++}

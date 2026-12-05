@@ -1,0 +1,8 @@
+[Unit]
+Description=Sogou E1 Status LED (superseded by sogou-battery-guard)
+After=sys-class-leds.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sogou-status-led
+RemainAfterExit=no

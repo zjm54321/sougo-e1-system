@@ -1,0 +1,15 @@
+diff --git a/sound/soc/rockchip/rockchip_multicodecs.c b/sound/soc/rockchip/rockchip_multicodecs.c
+--- a/sound/soc/rockchip/rockchip_multicodecs.c
++++ b/sound/soc/rockchip/rockchip_multicodecs.c
+@@ -996,6 +996,11 @@ static void rk_multicodec_shutdown(struct platform_device *pdev)
+ 	struct multicodecs_data *mc_data = platform_get_drvdata(pdev);
+ 
+ 	cancel_delayed_work_sync(&mc_data->handler);
++
++	/* Mute external amplifiers before the PMIC removes their power rails. */
++	gpiod_set_value_cansleep(mc_data->spk_ctl_gpio, 0);
++	gpiod_set_value_cansleep(mc_data->hp_ctl_gpio, 0);
++	msleep(40);
+ }
+ 
+ static const struct of_device_id rockchip_multicodecs_of_match[] = {
