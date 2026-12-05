@@ -1,0 +1,8 @@
+{
+  "id": "bt-mic",
+  "title": "电脑音频",
+  "icon": "headset_mic",
+  "entry": "app.so",
+  "order": 3,
+  "api_version": 1
+}
