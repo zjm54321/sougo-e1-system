@@ -1,0 +1,3 @@
+#!/bin/sh
+# Superseded by direct event-driven C control in libm3/hw_hal.c.
+exit 0

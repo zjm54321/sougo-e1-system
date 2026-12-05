@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+mountpoint -q /data
+fstype=$(findmnt -n -o FSTYPE /)
+opts=",$(findmnt -n -o OPTIONS /),"
+case "$fstype" in
+    ext4)
+        case "$opts" in *,rw,*) ;; *) exit 1 ;; esac
+        ;;
+    erofs)
+        case "$opts" in *,ro,*) ;; *) exit 1 ;; esac
+        ;;
+    *)
+        echo "Unsupported rootfs fstype: $fstype" >&2
+        exit 1
+        ;;
+esac
+systemctl is-active --quiet NetworkManager.service
+systemctl is-active --quiet sogou-m3-ui.service
+# The CLI activates de.pengutronix.rauc over D-Bus on demand.
+/usr/bin/rauc status mark-good
+# RAUC restores only the booted slot's attempts. Never enable an empty peer slot.
+slot=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in rauc.slot=A) slot=A ;; rauc.slot=B) slot=B ;; esac
+done
+case "$slot" in A|B) ;; *) echo "Cannot verify RAUC retries: missing rauc.slot=A/B" >&2; exit 1 ;; esac
+left=$(fw_printenv -n "BOOT_${slot}_LEFT")
+[ "$left" = 3 ] || {
+    echo "RAUC mark-good failed retry verification: BOOT_${slot}_LEFT=$left (expected 3)" >&2
+    exit 1
+}
+echo "RAUC boot $slot marked good: BOOT_${slot}_LEFT=$left"

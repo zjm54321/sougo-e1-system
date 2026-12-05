@@ -1,0 +1,15 @@
+[Unit]
+Description=Mark a healthy Sogou E1 RAUC boot good
+ConditionKernelCommandLine=rauc.slot
+After=dbus.service NetworkManager.service ssh.service sogou-m3-ui.service sogou-grow-data.service
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sogou-rauc-mark-good
+TimeoutStartSec=60
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

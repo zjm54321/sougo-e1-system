@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "total_sectors": 60620800,
+  "description": "Debian 13: preserve stock IDB and trust; move stock OEM to new OEM LBA",
+  "ddr": "../rk3308_471_ddr_stock_v129.bin",
+  "usbplug": "../rk3308_472_usbplug_nolimit.bin",
+  "build_gpt": true,
+  "entries": [
+    {
+      "name": "uboot",
+      "kind": "partition",
+      "image": "../images/uboot.img",
+      "start_lba": 8192,
+      "max_sectors": 4096
+    },
+    {
+      "name": "misc",
+      "kind": "partition",
+      "image": "../generated/misc_clear.img",
+      "start_lba": 16384,
+      "max_sectors": 2048,
+      "sha256": "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
+    },
+    {
+      "name": "boot",
+      "kind": "partition",
+      "image": "../images/boot.img",
+      "start_lba": 18432,
+      "max_sectors": 40960,
+      "sha256": "424bdb43a6b9aef7c5a81c6d84e16a7b97f22b7df27e42bdfbd5d594f81468b4"
+    },
+    {
+      "name": "oem",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_07_oem_lba0x1A8800_cnt0x20000.img",
+      "start_lba": 59392,
+      "max_sectors": 131072,
+      "sha256": "54d1027a41a22d0fd11cdc5f87d25fe8dc3371a180570720c34f99b48c8f7e37"
+    },
+    {
+      "name": "log",
+      "kind": "partition",
+      "image": "../generated/log_clear.img",
+      "start_lba": 190464,
+      "max_sectors": 8192,
+      "sha256": "bb9f8df61474d25e71fa00722318cd387396ca1736605e1248821cc0de3d3af8"
+    },
+    {
+      "name": "rootfs",
+      "kind": "partition",
+      "image": "../images/rootfs.img",
+      "start_lba": 198656,
+      "max_sectors": 60422111
+    },
+    {
+      "name": "backup_gpt",
+      "kind": "gpt_backup",
+      "image": "../generated/debian_backup_gpt.bin",
+      "start_lba": 60620767,
+      "sectors": 33,
+      "sha256": "b71d3eb9844ceb560f35ac18c2ae27914d3084d59229c533ca5f68bb14a2d5a4"
+    },
+    {
+      "name": "primary_gpt",
+      "kind": "gpt_primary",
+      "image": "../generated/debian_primary_gpt.bin",
+      "start_lba": 0,
+      "sectors": 34,
+      "sha256": "d5f1a324719b0fbbe8ce0f47de2d3304c72065c60663828f9e39cbcd46c6ddf6"
+    }
+  ],
+  "warnings": [
+    "Debian changes the partition layout and overwrites stock data. Stock sdcard was NOT backed up and cannot be restored by rollback."
+  ]
+}

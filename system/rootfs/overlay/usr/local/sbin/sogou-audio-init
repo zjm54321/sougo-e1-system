@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+# Restore the kernel-owned policy once per boot, including across UI restarts.
+# This C helper exits immediately; no userspace charging/poweroff loop remains.
+mkdir -p /run/sogou
+if [ ! -e /run/sogou/battery-config-applied ]; then
+    if /usr/local/sbin/sogou-led-haptic battery apply; then
+        touch /run/sogou/battery-config-applied
+    fi
+fi
+[ "${1-}" != --battery-only ] || exit 0
+if command -v amixer >/dev/null 2>&1; then
+    amixer -c 0 cset name='spk switch' on >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Line Out Playback Volume' 3,3 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='DAC HPMIX Playback Volume' 1,1 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Headphone Playback Switch' on,on >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Headphone Playback Volume' 26,26 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Speaker Switch' on >/dev/null 2>&1 || true
+fi
+# The codec's kernel VCM/PA sequencing owns warm-up; opening/closing playback
+# here toggles the speaker PA and produces a boot pop.

@@ -1,0 +1,217 @@
+name: Build and release signed Sogou E1 OTA
+
+on:
+  push:
+    tags:
+      - 'SE1A.*'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Rootfs profile (release = read-only EROFS; debug = writable ext4)'
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-ota-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-sign-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BUILD: /tmp/opencode/sogou-e1-build
+      SOGOU_USE_SYSTEM_TOOLS: '1'
+      SOGOU_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'release' }}
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CC: aarch64-linux-gnu-gcc
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Check out system sources
+        uses: actions/checkout@v4
+
+      - name: Set immutable build identity
+        id: meta
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            build_id=$GITHUB_REF_NAME
+          else
+            printf -v build_id 'SE1A.%s.%03d' "$(date -u +%y%m%d)" "$GITHUB_RUN_NUMBER"
+          fi
+          [[ $build_id =~ ^SE1A\.[A-Za-z0-9._-]+$ ]]
+          printf 'build_id=%s\n' "$build_id" >> "$GITHUB_OUTPUT"
+          printf 'SOGOU_BUILD_ID=%s\n' "$build_id" >> "$GITHUB_ENV"
+          mkdir -p "$BUILD/out"
+
+      - name: Install Ubuntu native and AArch64 build dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            debootstrap qemu-user-static binfmt-support erofs-utils e2fsprogs \
+            rauc squashfs-tools device-tree-compiler bison flex bc libssl-dev \
+            libelf-dev python3 python3-pil python3-fonttools python3-brotli \
+            python3-yaml python3-pyelftools python3-setuptools fonts-noto-cjk \
+            lz4 zlib1g-dev libasound2-dev linux-firmware kmod file patchelf \
+            rsync pkg-config curl wget git openssl xz-utils zstd util-linux \
+            autoconf automake libtool gettext ca-certificates
+          # Ubuntu's arm64 packages are on ports.ubuntu.com, not the amd64 mirror.
+          sudo dpkg --add-architecture arm64
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          path = Path("/etc/apt/sources.list.d/ubuntu.sources")
+          text = path.read_text()
+          stanzas = []
+          for stanza in text.strip().split("\n\n"):
+              lines = [line for line in stanza.splitlines() if not line.startswith("Architectures:")]
+              lines.append("Architectures: amd64")
+              stanzas.append("\n".join(lines))
+          path.write_text("\n\n".join(stanzas) + "\n")
+          PY
+          printf '%s\n' \
+            'deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports noble main universe restricted multiverse' \
+            'deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe restricted multiverse' \
+            'deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports noble-security main universe restricted multiverse' \
+            | sudo tee /etc/apt/sources.list.d/sogou-arm64.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev:arm64 libasound2-dev:arm64
+
+      - name: Fetch and verify locked upstream commits
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          source sources.lock
+          fetch_locked() {
+            local repo=$1 revision=$2 target=$3
+            [[ $revision =~ ^[0-9a-f]{40}$ ]]
+            git init "$target"
+            git -C "$target" remote add origin "$repo"
+            git -C "$target" fetch --depth=1 origin "$revision"
+            git -C "$target" checkout --detach FETCH_HEAD
+            [[ $(git -C "$target" rev-parse HEAD) == "$revision" ]]
+          }
+          fetch_locked "$UBOOT_REPO" "$UBOOT_REV" "$BUILD/u-boot-rk"
+          fetch_locked "$KERNEL_REPO" "$KERNEL_REV" "$BUILD/kernel-6.12"
+          fetch_locked "$LVGL_REPO" "$LVGL_REV" "$BUILD/lvgl"
+          fetch_locked "$UMTPRD_REPO" "$UMTPRD_REV" "$BUILD/uMTP-Responder"
+          fetch_locked "$RNNOISE_REPO" "$RNNOISE_REV" "$BUILD/rnnoise"
+
+      - name: Syntax-check build entrypoints
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for script in scripts/*.sh packages/dsp/build.sh packages/bootanim/build.sh packages/minimal/build.sh; do
+            bash -n "$script"
+          done
+          bash -n system/rootfs/overlay/usr/local/sbin/sogou-ssh-ctl
+          python3 -m py_compile scripts/prepare-ab-payloads.py
+          python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/release-ota.yml"))'
+
+      - name: Build U-Boot and Linux 6.12.69 with repository boot resources
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export JOBS="$(nproc)"
+          bash scripts/build-uboot.sh
+          bash scripts/build-kernel.sh
+
+      - name: Build RNNoise, DSP, boot animation, minimal init and MTP responder
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export JOBS="$(nproc)"
+          bash packages/dsp/build.sh cross
+          bash packages/bootanim/build.sh
+          bash packages/minimal/build.sh
+          make -C "$BUILD/uMTP-Responder" -j"$JOBS" CC=aarch64-linux-gnu-gcc
+          install -m 0755 "$BUILD/uMTP-Responder/umtprd" "$BUILD/out/umtprd"
+
+      - name: Build modular Wear OS 6 UI using system cross-tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Generated font_cjk.c/.h are checked-in build inputs. If regeneration
+          # is needed, the designer-owned generator uses system Noto CJK fonts.
+          test -s packages/ui/libm3/font_cjk.c
+          test -s packages/ui/libm3/font_cjk.h
+          make -C packages/ui -j"$(nproc)" CC=aarch64-linux-gnu-gcc \
+            LVGL_DIR="$BUILD/lvgl" OUT_ROOT="$BUILD/out" \
+            BUILD_DIR=build/aarch64 RPATH_DIR=/opt/sogou/lib \
+            EXTRA_LDFLAGS="-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1" all
+
+      - name: Build Debian 13 rootfs with selected profile
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s system/keys/rauc-ca.cert.pem
+          bash scripts/build-rootfs.sh --profile "$SOGOU_PROFILE"
+
+      - name: Sign and verify OTA bundle
+        shell: bash
+        env:
+          RAUC_SIGNING_KEY_PEM: ${{ secrets.RAUC_SIGNING_KEY_PEM }}
+          RAUC_SIGNING_KEY: ${{ github.workspace }}/system/keys/rauc-signing.key.pem
+          RAUC_SIGNING_CERT: ${{ github.workspace }}/system/keys/rauc-release.cert.pem
+        run: |
+          set -Eeuo pipefail
+          cleanup_key() {
+            if [[ -f "$RAUC_SIGNING_KEY" && ! -L "$RAUC_SIGNING_KEY" ]]; then
+              shred --remove=unlink -- "$RAUC_SIGNING_KEY"
+            fi
+          }
+          trap cleanup_key EXIT
+          [[ -n $RAUC_SIGNING_KEY_PEM ]] || { echo "RAUC_SIGNING_KEY_PEM is required." >&2; exit 1; }
+          [[ ! -e $RAUC_SIGNING_KEY && ! -L $RAUC_SIGNING_KEY ]]
+          (umask 077; printf '%s\n' "$RAUC_SIGNING_KEY_PEM" > "$RAUC_SIGNING_KEY")
+          unset RAUC_SIGNING_KEY_PEM
+          test -s "$RAUC_SIGNING_CERT"
+          bash scripts/prepare-rauc-keys.sh
+          bash scripts/pack-ab-images.sh --ota-only --profile "$SOGOU_PROFILE"
+          rauc info --confopt=keyring:check-purpose=codesign \
+            --keyring system/keys/rauc-ca.cert.pem "$BUILD/out/sogou-e1-$SOGOU_BUILD_ID.raucb"
+          (cd "$BUILD/out"; sha256sum -c "sogou-e1-$SOGOU_BUILD_ID.raucb.sha256")
+
+      - name: Remove signer even if a previous step failed
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          key="$GITHUB_WORKSPACE/system/keys/rauc-signing.key.pem"
+          if [[ -f $key && ! -L $key ]]; then
+            shred --remove=unlink -- "$key"
+          fi
+
+      - name: Retain repository-only A/B payloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: sogou-e1-${{ steps.meta.outputs.build_id }}-${{ env.SOGOU_PROFILE }}-ab
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            /tmp/opencode/sogou-e1-build/out/boot_a.img
+            /tmp/opencode/sogou-e1-build/out/rootfs_a.img
+            /tmp/opencode/sogou-e1-build/out/resource.img
+            /tmp/opencode/sogou-e1-build/out/uboot.img
+
+      - name: Publish verified GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.build_id }}
+          target_commitish: ${{ github.sha }}
+          name: Sogou E1 ${{ steps.meta.outputs.build_id }} (${{ env.SOGOU_PROFILE }})
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            /tmp/opencode/sogou-e1-build/out/sogou-e1-${{ steps.meta.outputs.build_id }}.raucb
+            /tmp/opencode/sogou-e1-build/out/sogou-e1-${{ steps.meta.outputs.build_id }}.raucb.sha256

@@ -1,0 +1,46 @@
+# Debian 13 aarch64 packages in addition to the existing base image:
+bluez-alsa-utils
+python3-dbus
+python3-gi
+gir1.2-glib-2.0
+#
+# Ensure BlueZ (bluetoothctl, btmgmt), the bluealsa daemon and its ALSA PCM
+# plugin are installed too. Where the distribution splits them, install the
+# bluez-alsa daemon and libasound2-plugin-bluez along with bluez-alsa-utils.
+# This note does not modify the rootfs package manifest; builder integration
+# must install the packages and explicitly enable the new service units.
+#
+# Microphone contract:
+# /opt/sogou/bin/sogou-audio-dsp --mode auto --nr on|off
+#   --stream-rate 16000 --stream-alsa bluealsa:DEV=XX:XX:XX:XX:XX:XX,PROFILE=sco
+# SIGRTMIN+1 toggles NR. A2DP Source uses --stream-rate 48000, PROFILE=a2dp.
+# bluealsa is started with --profile=hfp-hf --profile=a2dp-source --codec=+mSBC.
+# An existing BlueALSA instance must already enable these roles/codecs.
+#
+# HFP-HF needs a peer offering HFP Audio Gateway; A2DP Source needs an A2DP Sink.
+# Desktop Windows/macOS Bluetooth stacks often expose HFP-HF / A2DP Source
+# themselves, not the opposite roles. Those hosts may need an AG/Sink service;
+# these profiles alone cannot promise a native desktop Bluetooth microphone.
+# Wideband mSBC is checked at 16000 Hz; it requires peer and RTL8723DS SCO
+# transport support. Missing mSBC negotiation is reported, not called 16 kHz.
+# Class is read-only on org.bluez.Adapter1: btmgmt class 4 2 sets base 0x000408;
+# registered audio profiles contribute service bits. Status reports the observed
+# class accurately; 0x240408 is requested, not falsely asserted as effective.
+# BLE HOGP (0x1812, keyboard appearance 961) is separate from HFP/A2DP.
+# Keyboard report payload is 8 bytes for both GATT and /dev/hidg0. Consumer
+# media keys have a separate 2-byte BLE report; the existing USB boot-keyboard
+# descriptor has no Consumer Control report. No existing USB file is changed.
+# NoInputNoOutput pairing is unauthenticated: use only a bounded trusted pairing
+# window (sogou-bt-mic pair [seconds]) and verify the paired device on the host.
+#
+# Integration ownership:
+# sogou-bt-presenter grabs evdev only while /run/sogou/mode2_active exists.
+# sogou-bt-mic.service must be started explicitly in Mode 2 with a connected
+# compatible peer, then stopped on leaving Mode 2. No mode dispatcher is changed.
+# Battery guard publishes backlight_ceiling_pct=25 and low_power_active; it also
+# clamps current brightness. UI must respect that ceiling for subsequent writes.
+# sogou-led-haptic persists /run/sogou-ui-rgb-lock for ALL explicit LED states,
+# especially sleep/idle: removing it would allow legacy sogou-status-led to
+# relight the device. Coordinate UI lock ownership before handing RGB back.
+# Sleep orchestration must call sogou-led-haptic led sleep before suspending.
+# No LED/haptic service is added; this is a hardware CLI/helper for mode hooks.

@@ -1,0 +1,15 @@
+[Unit]
+Description=Sogou final power-off haptic and LED blackout
+DefaultDependencies=no
+After=shutdown.target
+Before=umount.target poweroff.target halt.target
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/local/sbin/sogou-led-haptic haptic power
+ExecStart=-/usr/local/sbin/sogou-led-haptic led sleep
+ExecStart=/bin/sh -c 'for led in /sys/class/leds/*; do [ ! -w "$led/trigger" ] || echo none > "$led/trigger"; [ ! -w "$led/brightness" ] || echo 0 > "$led/brightness"; done; exit 0'
+TimeoutStartSec=3
+
+[Install]
+WantedBy=poweroff.target halt.target

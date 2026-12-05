@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "total_sectors": 60620800,
+  "description": "Restore exact stock GPT and all backed-up partitions; IDB untouched",
+  "ddr": "../rk3308_471_ddr_stock_v129.bin",
+  "usbplug": "../rk3308_472_usbplug_nolimit.bin",
+  "build_gpt": false,
+  "entries": [
+    {
+      "name": "uboot",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_00_uboot_lba0x2000_cnt0x1000.img",
+      "start_lba": 8192,
+      "sectors": 4096,
+      "max_sectors": 4096,
+      "sha256": "09f3cc0ec4bf895f67f4e458029f730d935ad35a722ebc0332ebfd2e845e71d2"
+    },
+    {
+      "name": "trust",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_01_trust_lba0x3000_cnt0x1000.img",
+      "start_lba": 12288,
+      "sectors": 4096,
+      "max_sectors": 4096,
+      "sha256": "64915e9484ff261f29b77dd5496600c9b7e83546448458756080045618993d87",
+      "allow_trust": true
+    },
+    {
+      "name": "misc",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_02_misc_lba0x4000_cnt0x800.img",
+      "start_lba": 16384,
+      "sectors": 2048,
+      "max_sectors": 2048,
+      "sha256": "9f4c436a77b688246fce0d0966cc1a277f3a40450e774ab1520ae84fd4b04f77"
+    },
+    {
+      "name": "boot_a",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_03_boot_a_lba0x4800_cnt0xA000.img",
+      "start_lba": 18432,
+      "sectors": 40960,
+      "max_sectors": 40960,
+      "sha256": "64b7abc2249500e5dd782e88ab08909d850c449cd0205ba2bd9b813924ef3c44"
+    },
+    {
+      "name": "boot_b",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_04_boot_b_lba0xE800_cnt0xA000.img",
+      "start_lba": 59392,
+      "sectors": 40960,
+      "max_sectors": 40960,
+      "sha256": "64b7abc2249500e5dd782e88ab08909d850c449cd0205ba2bd9b813924ef3c44"
+    },
+    {
+      "name": "system_a",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_05_system_a_lba0x18800_cnt0xC8000.img",
+      "start_lba": 100352,
+      "sectors": 819200,
+      "max_sectors": 819200,
+      "sha256": "ce97c90bdf778bc8f37b1d648ec7382d7f7d59a053ff61b8a494c58919261328"
+    },
+    {
+      "name": "system_b",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_06_system_b_lba0xE0800_cnt0xC8000.img",
+      "start_lba": 919552,
+      "sectors": 819200,
+      "max_sectors": 819200,
+      "sha256": "ce97c90bdf778bc8f37b1d648ec7382d7f7d59a053ff61b8a494c58919261328"
+    },
+    {
+      "name": "oem",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_07_oem_lba0x1A8800_cnt0x20000.img",
+      "start_lba": 1738752,
+      "sectors": 131072,
+      "max_sectors": 131072,
+      "sha256": "54d1027a41a22d0fd11cdc5f87d25fe8dc3371a180570720c34f99b48c8f7e37"
+    },
+    {
+      "name": "userdata",
+      "kind": "partition",
+      "image": "../stock_backup/raw/part_08_userdata_lba0x1C8800_cnt0x200000.img",
+      "start_lba": 1869824,
+      "sectors": 2097152,
+      "max_sectors": 2097152,
+      "sha256": "68f7bdc131cd8135c6a48f2f786934b7de12543b1d2b5d652cfa5598525bb696"
+    },
+    {
+      "name": "backup_gpt",
+      "kind": "gpt_backup",
+      "image": "../generated/stock_backup_gpt.bin",
+      "start_lba": 60620767,
+      "sectors": 33,
+      "sha256": "a58ed598c805ba852d6aefcb2c8fa73658eb55e0130a188f05a021caa9bf6fc3"
+    },
+    {
+      "name": "primary_gpt",
+      "kind": "gpt_primary",
+      "image": "../generated/stock_primary_gpt.bin",
+      "start_lba": 0,
+      "sectors": 34,
+      "sha256": "f76691c9a939cad5cce0b9f059571a542655ee4e474b417e3d18261b24a733c4"
+    }
+  ],
+  "warnings": [
+    "Stock sdcard (27.01 GiB) was skipped by the backup and is NOT restored. Original sdcard files may be lost or its filesystem damaged after Debian; do not treat rollback as full user-data recovery."
+  ]
+}

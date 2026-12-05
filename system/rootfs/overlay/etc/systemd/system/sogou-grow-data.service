@@ -1,0 +1,14 @@
+[Unit]
+Description=Grow only Sogou E1 p12 persistent data filesystem
+After=local-fs.target sogou-m3-ui.service
+RequiresMountsFor=/data
+ConditionPathExists=!/data/.sogou-data-grown
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sogou-grow-data
+TimeoutStartSec=300
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Manage BlueALSA HFP-HF/mSBC and A2DP Source DSP streaming."""
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUN = Path("/run/sogou")
+STATE = RUN / "bt_mic_state.json"
+DSP_PID = RUN / "bt_mic_dsp.pid"
+CONTROLLER_PID = RUN / "bt_mic_controller.pid"
+DSP = "/opt/sogou/bin/sogou-audio-dsp"
+
+
+def read_state() -> dict:
+    """Return last controller state; absent state means stopped."""
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {"running": False, "nr": False, "phase": "stopped"}
+
+
+def write_state(state: dict) -> None:
+    """Atomically publish controller status for the UI."""
+    RUN.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = int(time.time())
+    temporary = STATE.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(state, sort_keys=True) + "\n")
+    temporary.replace(STATE)
+
+
+def pid_alive(path: Path) -> bool:
+    try:
+        pid = int(path.read_text())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def configure_adapter() -> dict:
+    """Publish the mic under the system's BlueZ name and device class."""
+    import dbus
+
+    bus = dbus.SystemBus()
+    manager = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+    for path, interfaces in manager.GetManagedObjects().items():
+        adapter = interfaces.get("org.bluez.Adapter1")
+        if adapter is not None:
+            props = dbus.Interface(bus.get_object("org.bluez", path), "org.freedesktop.DBus.Properties")
+            props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+            props.Set("org.bluez.Adapter1", "Alias", dbus.String("Sogou E1"))
+            props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
+            props.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(True))
+            return {
+                "adapter": str(path), "observed_class": f"0x{int(adapter.get('Class', 0)):06x}",
+                "requested_base_class": "0x00041c", "requested_class": "0x20041c",
+            }
+    raise RuntimeError("no Bluetooth adapter")
+
+
+def select_pcm(bus, timeout: int = 30) -> dict:
+    """Wait for a peer playback PCM, preferring negotiated 16 kHz mSBC."""
+    import dbus
+
+    deadline = time.monotonic() + timeout
+    last_error = "No connected HFP Audio Gateway or A2DP Sink PCM"
+    while time.monotonic() < deadline:
+        try:
+            manager = dbus.Interface(bus.get_object("org.bluealsa", "/org/bluealsa"), "org.bluealsa.Manager1")
+            pcms = manager.GetPCMs()
+            candidates = sorted(pcms.items(), key=lambda item: "HFP" not in str(item[1].get("Transport", "")).upper())
+            for path, props in candidates:
+                transport = str(props.get("Transport", "")).upper().replace("_", "-")
+                if str(props.get("Mode", "")) != "sink":
+                    continue
+                if "HFP-HF" in transport:
+                    if str(props.get("Codec", "")).lower() != "msbc" or int(props.get("Sampling", 0)) != 16000:
+                        last_error = "HFP peer has not negotiated mSBC at 16000 Hz"
+                        try:
+                            dbus.Interface(bus.get_object("org.bluealsa", path), "org.bluealsa.PCM1").SelectCodec("mSBC", {})
+                        except dbus.exceptions.DBusException as exc:
+                            last_error += f": {exc}"
+                        continue
+                    profile, rate = "sco", 16000
+                elif "A2DP-SOURCE" in transport:
+                    profile, rate = "a2dp", 48000
+                else:
+                    continue
+                device = str(props["Device"])
+                address = device.rsplit("dev_", 1)[-1].replace("_", ":")
+                return {
+                    "pcm": f"bluealsa:DEV={address},PROFILE={profile}",
+                    "transport": str(props["Transport"]), "codec": str(props.get("Codec", "")),
+                    "stream_rate": rate, "pcm_path": str(path), "device": address,
+                }
+        except dbus.exceptions.DBusException as exc:
+            last_error = str(exc)
+        time.sleep(1)
+    raise RuntimeError(last_error)
+
+
+def terminate(child: subprocess.Popen | None) -> None:
+    """Give DSP time to flush its stream before terminating the transport."""
+    if child is None or child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
+
+
+def supervise(nr: str) -> int:
+    """Own child processes; only one supervisor may run at a time."""
+    RUN.mkdir(parents=True, exist_ok=True)
+    lock = (RUN / "bt_mic.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError("Bluetooth microphone controller is already running")
+    CONTROLLER_PID.write_text(f"{os.getpid()}\n")
+    state = {"running": False, "nr": nr == "on", "phase": "starting", "controller_pid": os.getpid()}
+    write_state(state)
+    bluealsa, dsp = None, None
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        # Break out of the startup wait too; finally always cleans children.
+        if state["phase"] != "streaming":
+            raise InterruptedError("microphone startup stopped")
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    try:
+        state.update(configure_adapter())
+        import dbus
+        bus = dbus.SystemBus()
+        if bus.name_has_owner("org.bluealsa"):
+            state["bluealsa_owned"] = False
+            state["profile_note"] = "Using existing BlueALSA; required roles must already be enabled"
+        else:
+            bluealsa = subprocess.Popen([
+                "bluealsa", "--profile=hfp-hf", "--profile=a2dp-source", "--codec=+mSBC",
+            ])
+            state["bluealsa_owned"] = True
+            state["bluealsa_pid"] = bluealsa.pid
+        write_state(state)
+        state.update(select_pcm(bus))
+        # Profiles may have added service bits after daemon registration.
+        props = dbus.Interface(bus.get_object("org.bluez", state["adapter"]), "org.freedesktop.DBus.Properties")
+        state["observed_class"] = f"0x{int(props.Get('org.bluez.Adapter1', 'Class')):06x}"
+        dsp = subprocess.Popen([
+            DSP, "--mode", "auto", "--nr", nr,
+            "--stream-rate", str(state["stream_rate"]), "--stream-alsa", state["pcm"],
+        ])
+        DSP_PID.write_text(f"{dsp.pid}\n")
+        time.sleep(0.5)
+        if dsp.poll() is not None:
+            raise RuntimeError(f"sogou-audio-dsp exited during startup with status {dsp.returncode}")
+        state.update({"running": True, "phase": "streaming", "dsp_pid": dsp.pid})
+        write_state(state)
+        while not stopping:
+            if dsp.poll() is not None:
+                raise RuntimeError(f"sogou-audio-dsp exited with status {dsp.returncode}")
+            if bluealsa is not None and bluealsa.poll() is not None:
+                raise RuntimeError(f"bluealsa exited with status {bluealsa.returncode}")
+            time.sleep(0.5)
+        return 0
+    except InterruptedError:
+        return 0
+    except Exception as exc:
+        # The supervisor must publish failure and reap children for D-Bus and
+        # dependency errors too, including errors before dbus is imported.
+        state["error"] = str(exc)
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        terminate(dsp)
+        terminate(bluealsa)
+        # Preserve a live toggle's latest NR state.
+        state["nr"] = read_state().get("nr", state["nr"])
+        state.update({"running": False, "phase": "failed" if "error" in state else "stopped"})
+        state.pop("dsp_pid", None)
+        state.pop("controller_pid", None)
+        write_state(state)
+        DSP_PID.unlink(missing_ok=True)
+        CONTROLLER_PID.unlink(missing_ok=True)
+        lock.close()
+
+
+def start(nr: str, foreground: bool) -> int:
+    if foreground:
+        return supervise(nr)
+    if pid_alive(CONTROLLER_PID):
+        raise RuntimeError("Bluetooth microphone controller is already running")
+    RUN.mkdir(parents=True, exist_ok=True)
+    with (RUN / "bt_mic.log").open("a") as log:
+        child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "start", "--nr", nr, "--foreground"],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        state = read_state()
+        if state.get("controller_pid") == child.pid and state.get("running"):
+            print(json.dumps(state, sort_keys=True))
+            return 0
+        if child.poll() is not None:
+            raise RuntimeError(f"microphone startup failed: {state.get('error', 'see /run/sogou/bt_mic.log')}")
+        time.sleep(0.2)
+    child.terminate()
+    raise RuntimeError("microphone startup timed out; no compatible connected peer")
+
+
+def stop() -> int:
+    if pid_alive(CONTROLLER_PID):
+        os.kill(int(CONTROLLER_PID.read_text()), signal.SIGTERM)
+        deadline = time.monotonic() + 15
+        while pid_alive(CONTROLLER_PID) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if pid_alive(CONTROLLER_PID):
+            raise RuntimeError("controller did not stop within 15 seconds")
+    elif pid_alive(DSP_PID):
+        # Recover an orphaned DSP if its supervisor was killed.
+        os.kill(int(DSP_PID.read_text()), signal.SIGTERM)
+        DSP_PID.unlink(missing_ok=True)
+    print(json.dumps(read_state(), sort_keys=True))
+    return 0
+
+
+def toggle_nr() -> int:
+    if not pid_alive(DSP_PID):
+        raise RuntimeError("no running Bluetooth microphone DSP")
+    state = read_state()
+    os.kill(int(DSP_PID.read_text()), signal.SIGRTMIN + 1)
+    state["nr"] = not state.get("nr", False)
+    write_state(state)
+    print(json.dumps(state, sort_keys=True))
+    return 0
+
+
+def pair(timeout: int) -> int:
+    """Open a pairing window using the system-wide default agent."""
+    import dbus
+
+    bus = dbus.SystemBus()
+    manager = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+    was_discoverable = next(
+        (bool(ifaces["org.bluez.Adapter1"]["Discoverable"]) for ifaces in manager.GetManagedObjects().values()
+         if "org.bluez.Adapter1" in ifaces),
+        False,
+    )
+    adapter = configure_adapter()
+    try:
+        time.sleep(timeout)
+        print(json.dumps({"pairing_window_seconds": timeout, **adapter}, sort_keys=True))
+        return 0
+    finally:
+        if not was_discoverable:
+            props = dbus.Interface(bus.get_object("org.bluez", adapter["adapter"]), "org.freedesktop.DBus.Properties")
+            props.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(False))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    start_parser = commands.add_parser("start")
+    start_parser.add_argument("--nr", choices=("on", "off"), default="on")
+    start_parser.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    commands.add_parser("stop")
+    commands.add_parser("toggle-nr")
+    commands.add_parser("status")
+    pair_parser = commands.add_parser("pair")
+    pair_parser.add_argument("timeout_sec", type=int, nargs="?", default=60)
+    args = parser.parse_args()
+    try:
+        if args.command == "start":
+            return start(args.nr, args.foreground)
+        if args.command == "stop":
+            return stop()
+        if args.command == "toggle-nr":
+            return toggle_nr()
+        if args.command == "pair":
+            if not 1 <= args.timeout_sec <= 600:
+                raise ValueError("pair timeout must be between 1 and 600 seconds")
+            return pair(args.timeout_sec)
+        state = read_state()
+        state["running"] = pid_alive(DSP_PID) and pid_alive(CONTROLLER_PID)
+        print(json.dumps(state, sort_keys=True))
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"running": False, "error": str(exc)}, sort_keys=True), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

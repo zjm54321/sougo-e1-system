@@ -1,0 +1,8 @@
+{
+  "charge_limit_pct": 90,
+  "hysteresis_pct": 5,
+  "smooth_charge": true,
+  "low_power_pct": 15,
+  "critical_shutdown_pct": 3,
+  "critical_voltage_mv": 3450
+}
