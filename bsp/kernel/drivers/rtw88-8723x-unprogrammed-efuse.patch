@@ -1,0 +1,36 @@
+--- a/drivers/net/wireless/realtek/rtw88/rtw8723x.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8723x.c
+@@ -248,14 +248,14 @@ static int __rtw8723x_read_efuse(struct rtw_dev *rtwdev, u8 *log_map)
+ 	efuse_debug_dump(rtwdev, map);
+ 
+ 	efuse->rfe_option = 0;
+-	efuse->rf_board_option = map->rf_board_option;
+-	efuse->crystal_cap = map->xtal_k;
++	efuse->rf_board_option = map->rf_board_option == 0xff ? 0x20 : map->rf_board_option;
++	efuse->crystal_cap = map->xtal_k == 0xff ? 0x20 : map->xtal_k;
+ 	efuse->pa_type_2g = map->pa_type;
+ 	efuse->lna_type_2g = map->lna_type_2g[0];
+ 	efuse->channel_plan = map->channel_plan;
+ 	efuse->country_code[0] = map->country_code[0];
+ 	efuse->country_code[1] = map->country_code[1];
+-	efuse->bt_setting = map->rf_bt_setting;
++	efuse->bt_setting = map->rf_bt_setting == 0xff ? 0x01 : map->rf_bt_setting;
+ 	efuse->regd = map->rf_board_option & 0x7;
+ 	efuse->thermal_meter[0] = map->thermal_meter;
+ 	efuse->thermal_meter_k = map->thermal_meter;
+@@ -280,6 +280,15 @@ static int __rtw8723x_read_efuse(struct rtw_dev *rtwdev, u8 *log_map)
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (!is_valid_ether_addr(efuse->addr)) {
++		/* Sogou E1: unprogrammed efuse needs a stable local MAC. */
++		static const u8 sogou_e1_addr[ETH_ALEN] = {
++			0x02, 0x53, 0x04, 0x06, 0x33, 0x08
++		};
++
++		ether_addr_copy(efuse->addr, sogou_e1_addr);
++	}
++
+ 	return 0;
+ }
+ 

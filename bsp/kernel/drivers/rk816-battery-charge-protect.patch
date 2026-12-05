@@ -1,0 +1,310 @@
+--- a/drivers/power/supply/rk816_battery.c
++++ b/drivers/power/supply/rk816_battery.c
+@@ -25,12 +25,14 @@
+ #include <linux/jiffies.h>
+ #include <linux/mfd/rk808.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_device.h>
+ #include <linux/of_gpio.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/power/rk_usbbc.h>
+ #include <linux/regmap.h>
++#include <linux/reboot.h>
+ #include <linux/rk_keys.h>
+ #include <linux/rtc.h>
+ #include <linux/timer.h>
+@@ -163,6 +165,11 @@
+ 	struct power_supply		*bat;
+ 	struct power_supply		*usb;
+ 	struct power_supply		*ac;
++	struct mutex			charge_lock;
++	int				charge_control_end_threshold;
++	bool				smooth_charge;
++	bool				charge_capped;
++	unsigned int			low_battery_samples;
+ 	struct battery_platform_data	*pdata;
+ 	struct workqueue_struct		*bat_monitor_wq;
+ 	struct workqueue_struct		*usb_charger_wq;
+@@ -1091,8 +1098,47 @@
+ 	POWER_SUPPLY_PROP_CHARGE_FULL,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+ 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ };
+ 
++static void rk816_bat_charge_protect(struct rk816_battery *di);
++
++static ssize_t smooth_charge_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct rk816_battery *di = power_supply_get_drvdata(dev_get_drvdata(dev));
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(di->smooth_charge));
++}
++
++static ssize_t smooth_charge_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct rk816_battery *di = power_supply_get_drvdata(dev_get_drvdata(dev));
++	int value, ret;
++
++	ret = kstrtoint(buf, 10, &value);
++	if (ret)
++		return ret;
++	if (value != 0 && value != 1)
++		return -EINVAL;
++
++	mutex_lock(&di->charge_lock);
++	WRITE_ONCE(di->smooth_charge, value);
++	rk816_bat_charge_protect(di);
++	mutex_unlock(&di->charge_lock);
++	power_supply_changed(di->bat);
++	return count;
++}
++static DEVICE_ATTR_RW(smooth_charge);
++
++static struct attribute *rk816_bat_charge_attrs[] = {
++	&dev_attr_smooth_charge.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(rk816_bat_charge);
++
+ static int rk816_bat_ac_set_property(struct power_supply *psy,
+ 				     enum power_supply_property psp,
+ 				     const union power_supply_propval *val)
+@@ -1209,6 +1255,8 @@
+ 			val->intval = VIRTUAL_STATUS;
+ 		if (!rk816_bat_is_input_enabled(di))
+ 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (READ_ONCE(di->charge_capped))
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		break;
+ 	case POWER_SUPPLY_PROP_TEMP:
+ 		val->intval = di->temperature;
+@@ -1225,6 +1273,9 @@
+ 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
+ 		val->intval = rk816_battery_time_to_full(di);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = READ_ONCE(di->charge_control_end_threshold);
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1325,12 +1376,38 @@
+ 	return 0;
+ }
+ 
++static int rk816_battery_set_property(struct power_supply *psy,
++				     enum power_supply_property psp,
++				     const union power_supply_propval *val)
++{
++	struct rk816_battery *di = power_supply_get_drvdata(psy);
++
++	if (psp != POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
++	    val->intval < 50 || val->intval > 100)
++		return -EINVAL;
++
++	mutex_lock(&di->charge_lock);
++	WRITE_ONCE(di->charge_control_end_threshold, val->intval);
++	rk816_bat_charge_protect(di);
++	mutex_unlock(&di->charge_lock);
++	power_supply_changed(di->bat);
++	return 0;
++}
++
++static int rk816_battery_writable_property(struct power_supply *psy,
++					  enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
++}
++
+ static const struct power_supply_desc rk816_bat_desc = {
+ 	.name		= "battery",
+ 	.type		= POWER_SUPPLY_TYPE_BATTERY,
+ 	.properties	= rk816_bat_props,
+ 	.num_properties	= ARRAY_SIZE(rk816_bat_props),
+ 	.get_property	= rk816_battery_get_property,
++	.set_property	= rk816_battery_set_property,
++	.property_is_writeable = rk816_battery_writable_property,
+ };
+ 
+ static const struct power_supply_desc rk816_ac_desc = {
+@@ -1355,7 +1432,10 @@
+ 
+ static int rk816_bat_init_power_supply(struct rk816_battery *di)
+ {
+-	struct power_supply_config psy_cfg = { .drv_data = di, };
++	struct power_supply_config psy_cfg = {
++		.drv_data = di,
++		.attr_grp = rk816_bat_charge_groups,
++	};
+ 
+ 	di->bat = devm_power_supply_register(di->dev,
+ 					     &rk816_bat_desc, &psy_cfg);
+@@ -1364,6 +1444,7 @@
+ 		return PTR_ERR(di->bat);
+ 	}
+ 
++	psy_cfg.attr_grp = NULL;
+ 	di->ac = devm_power_supply_register(di->dev,
+ 					    &rk816_ac_desc, &psy_cfg);
+ 	if (IS_ERR(di->ac)) {
+@@ -1566,6 +1647,46 @@
+ 	rk816_bat_write(di, RK816_USB_CTRL_REG, usb_ctrl);
+ }
+ 
++/* Caller holds charge_lock; cell charging never disconnects VCC_SYS input. */
++static void rk816_bat_charge_protect(struct rk816_battery *di)
++{
++	bool external_power = di->usb_in || di->ac_in || di->dc_in;
++	bool capped = di->charge_capped;
++	int limit = di->charge_control_end_threshold;
++	int input_current, ret;
++
++	if (!external_power || limit == 100)
++		capped = false;
++	else if (di->dsoc >= limit)
++		capped = true;
++	else if (di->dsoc <= limit - 5)
++		capped = false;
++
++	ret = regmap_update_bits(di->regmap, RK816_CHRG_CTRL_REG1,
++				 CHRG_EN, capped ? 0 : CHRG_EN);
++	if (ret)
++		dev_err_ratelimited(di->dev, "charge protection update failed: %d\n", ret);
++	else
++		WRITE_ONCE(di->charge_capped, capped);
++
++	if (!external_power)
++		return;
++
++	if (di->smooth_charge) {
++		/* POWER_SUPPLY_PROP_TEMP is in tenths of a degree Celsius. */
++		if (di->dsoc < 10 || di->dsoc >= 85 || di->temperature >= 420)
++			input_current = INPUT_CUR450MA;
++		else if (di->dsoc >= 75)
++			input_current = INPUT_CUR850MA;
++		else
++			input_current = INPUT_CUR1250MA;
++	} else {
++		input_current = di->ac_in || di->dc_in ?
++				di->chrg_cur_input : INPUT_CUR450MA;
++	}
++	rk816_bat_set_input_current(di, input_current);
++}
++
+ static void rk816_bat_set_chrg_param(struct rk816_battery *di,
+ 				     enum charger_t charger_type)
+ {
+@@ -1573,6 +1694,7 @@
+ 	const char *charger_name[] = {"NONE", "NONE USB", "USB", "AC",
+ 				      "CDP1.5A", "DC", "NONE DC"};
+ 
++	mutex_lock(&di->charge_lock);
+ 	switch (charger_type) {
+ 	case USB_TYPE_UNKNOWN_CHARGER:
+ 		di->usb_in = 0;
+@@ -1670,6 +1792,11 @@
+ 	if (di->dsoc == 100 && rk816_bat_chrg_online(di))
+ 		di->prop_status = POWER_SUPPLY_STATUS_FULL;
+ 
++	/* Includes immediate CHRG_EN restoration on removal of USB, AC or DC. */
++	rk816_bat_charge_protect(di);
++	mutex_unlock(&di->charge_lock);
++	power_supply_changed(di->bat);
++
+ 	rk816_bat_update_leds(di, di->prop_status);
+ }
+ 
+@@ -3395,6 +3522,7 @@
+ {
+ 	u8 status, thermal;
+ 	static int old_soc = -1;
++	static int old_status = -1;
+ 
+ 	/* check dsoc */
+ 	if (di->dsoc > 100)
+@@ -3403,15 +3531,18 @@
+ 		di->dsoc = 0;
+ 
+ 	/* update prop and leds */
+-	if (rk816_bat_chrg_online(di)) {
+-		if (di->dsoc == 100)
++	if (di->usb_in || di->ac_in || di->dc_in) {
++		if (di->charge_capped)
++			di->prop_status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		else if (di->dsoc == 100)
+ 			di->prop_status = POWER_SUPPLY_STATUS_FULL;
+ 		else
+ 			di->prop_status = POWER_SUPPLY_STATUS_CHARGING;
+-		rk816_bat_update_leds(di, di->prop_status);
+-	}
++	} else
++		di->prop_status = POWER_SUPPLY_STATUS_DISCHARGING;
++	rk816_bat_update_leds(di, di->prop_status);
+ 
+-	if (di->dsoc == old_soc)
++	if (di->dsoc == old_soc && di->prop_status == old_status)
+ 		return;
+ 
+ 	/* report changed dsoc */
+@@ -3419,6 +3550,7 @@
+ 	status = rk816_bat_read(di, RK816_SUP_STS_REG);
+ 	status = (status & CHRG_STATUS_MSK) >> 4;
+ 	old_soc = di->dsoc;
++	old_status = di->prop_status;
+ 	di->last_dsoc = di->dsoc;
+ 	power_supply_changed(di->bat);
+ 	BAT_INFO("changed: dsoc=%d, rsoc=%d, v=%d, ov=%d c=%d, cap=%d, f=%d, st=%s, hotdie=%d\n",
+@@ -3897,7 +4029,7 @@
+ 	}
+ }
+ 
+-static void rk816_battery_work(struct work_struct *work)
++static void rk816_bat_monitor_work(struct work_struct *work)
+ {
+ 	struct rk816_battery *di =
+ 		container_of(work, struct rk816_battery, bat_delay_work.work);
+@@ -3910,6 +4042,19 @@
+ 	rk816_bat_update_ocv_table(di);
+ 	rk816_bat_lowpwr_check(di);
+ 	rk816_bat_display_smooth(di);
++	mutex_lock(&di->charge_lock);
++	rk816_bat_charge_protect(di);
++	mutex_unlock(&di->charge_lock);
++	if (!(di->usb_in || di->ac_in || di->dc_in) &&
++	    di->dsoc <= 3 && di->voltage_avg < 3450) {
++		if (di->low_battery_samples < 3 && ++di->low_battery_samples == 3) {
++			dev_warn(di->dev, "critical battery: capacity=%d voltage=%dmV\n",
++				 di->dsoc, di->voltage_avg);
++			orderly_poweroff(true);
++		}
++	} else {
++		di->low_battery_samples = 0;
++	}
+ 	rk816_bat_power_supply_changed(di);
+ 	rk816_bat_save_data(di);
+ 	rk816_bat_debug_info(di);
+@@ -4911,6 +5056,9 @@
+ 	di->pdev = pdev;
+ 	di->dev = &pdev->dev;
+ 	di->regmap = rk816->regmap;
++	mutex_init(&di->charge_lock);
++	di->charge_control_end_threshold = 90;
++	di->smooth_charge = true;
+ 	platform_set_drvdata(pdev, di);
+ 
+ 	ret = rk816_bat_parse_dt(di);
+@@ -4942,7 +5090,7 @@
+ 	wake_lock_init(&di->wake_lock, WAKE_LOCK_SUSPEND, "rk816_bat_lock");
+ 	di->bat_monitor_wq = alloc_ordered_workqueue("%s",
+ 			WQ_MEM_RECLAIM | WQ_FREEZABLE, "rk816-bat-monitor-wq");
+-	INIT_DELAYED_WORK(&di->bat_delay_work, rk816_battery_work);
++	INIT_DELAYED_WORK(&di->bat_delay_work, rk816_bat_monitor_work);
+ 
+ 	ret = rk816_bat_init_irqs(di);
+ 	if (ret) {

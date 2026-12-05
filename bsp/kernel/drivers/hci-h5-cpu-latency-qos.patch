@@ -1,0 +1,32 @@
+--- a/drivers/bluetooth/hci_h5.c
++++ b/drivers/bluetooth/hci_h5.c
+@@ -12,6 +12,7 @@
+ #include <linux/kernel.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/of.h>
++#include <linux/pm_qos.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/serdev.h>
+ #include <linux/skbuff.h>
+@@ -900,6 +901,7 @@
+ #ifdef CONFIG_BT_HCIUART_RTL
+ static int h5_btrtl_setup(struct h5 *h5)
+ {
++	struct pm_qos_request cpu_latency_req = {};
+ 	struct btrtl_device_info *btrtl_dev;
+ 	struct sk_buff *skb;
+ 	__le32 baudrate_data;
+@@ -937,7 +939,13 @@
+ 	if (flow_control)
+ 		set_bit(H5_HW_FLOW_CONTROL, &h5->flags);
+ 
++	/*
++	 * At 1.5 Mbps the UART FIFO cannot cover RK3308 CPU_SLEEP's 250 us
++	 * exit latency. Keep WFI available only for the firmware transfer.
++	 */
++	cpu_latency_qos_add_request(&cpu_latency_req, 100);
+ 	err = btrtl_download_firmware(h5->hu->hdev, btrtl_dev);
++	cpu_latency_qos_remove_request(&cpu_latency_req);
+ 	/* Give the device some time before the hci-core sends it a reset */
+ 	usleep_range(10000, 20000);
+ 	if (err)

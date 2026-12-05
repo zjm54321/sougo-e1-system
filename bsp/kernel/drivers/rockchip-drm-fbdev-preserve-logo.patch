@@ -1,0 +1,110 @@
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_fbdev.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_fbdev.c
+@@ -25,6 +25,80 @@
+ 	return drm_gem_mmap_obj(private->fbdev_bo, private->fbdev_bo->size, vma);
+ }
+ 
++/*
++ * Without fbcon, initial_config only registers fb0. Copy the active loader
++ * plane before committing fb0, so mmap-only clients get live scanout without
++ * replacing the loader logo with the newly allocated, zero-filled buffer.
++ */
++static void rockchip_fbdev_copy_logo(struct drm_fb_helper *helper)
++{
++	struct rockchip_drm_private *private = helper->dev->dev_private;
++	struct rockchip_gem_object *dst = to_rockchip_obj(private->fbdev_bo);
++	struct drm_crtc *crtc;
++
++	drm_modeset_lock_all(helper->dev);
++	drm_for_each_crtc(crtc, helper->dev) {
++		struct drm_plane_state *state = crtc->primary->state;
++		struct drm_framebuffer *fb = state->fb;
++		struct rockchip_drm_logo_fb *logo_fb;
++		const u8 *src;
++		unsigned int cpp, x, y, sx, sy, width, height;
++
++		if (!crtc->state->active || !fb || !fb->obj[0] ||
++		    to_rockchip_obj(fb->obj[0])->buf_type !=
++		    ROCKCHIP_GEM_BUF_TYPE_LOGO)
++			continue;
++		logo_fb = to_rockchip_logo_fb(fb);
++		cpp = fb->format->cpp[0];
++		if ((fb->format->format != DRM_FORMAT_RGB565 &&
++		     fb->format->format != DRM_FORMAT_RGB888 &&
++		     fb->format->format != DRM_FORMAT_XRGB8888) ||
++		    helper->fb->format->format != DRM_FORMAT_XRGB8888 ||
++		    (u64)fb->offsets[0] + (u64)fb->pitches[0] * fb->height >
++		    logo_fb->logo->size || !state->crtc_w || !state->crtc_h)
++			continue;
++
++		src = logo_fb->logo->kvaddr + fb->offsets[0];
++		width = helper->fb->width;
++		height = helper->fb->height;
++		for (y = 0; y < height; y++) {
++			u32 *row = dst->kvaddr + y * helper->fb->pitches[0];
++
++			if ((int)y < state->crtc_y ||
++			    (int)y >= state->crtc_y + state->crtc_h)
++				continue;
++			sy = (state->src_y + div_u64((u64)(y - state->crtc_y) *
++						    state->src_h, state->crtc_h)) >> 16;
++			for (x = 0; x < width; x++) {
++				const u8 *pixel;
++				u32 rgb;
++
++				if ((int)x < state->crtc_x ||
++				    (int)x >= state->crtc_x + state->crtc_w)
++					continue;
++				sx = (state->src_x + div_u64((u64)(x - state->crtc_x) *
++							    state->src_w, state->crtc_w)) >> 16;
++				if (sx >= fb->width || sy >= fb->height)
++					continue;
++				pixel = src + sy * fb->pitches[0] + sx * cpp;
++				rgb = pixel[0] | pixel[1] << 8;
++				if (cpp == 2) {
++					u32 r = (rgb >> 11) & 0x1f;
++					u32 g = (rgb >> 5) & 0x3f;
++					u32 b = rgb & 0x1f;
++
++					rgb = ((r << 3 | r >> 2) << 16) |
++					      ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
++				} else
++					rgb |= pixel[2] << 16;
++				row[x] = rgb;
++			}
++		}
++		break; /* fbdev clones one surface; E1 has one active RGB panel. */
++	}
++	drm_modeset_unlock_all(helper->dev);
++}
++
+ static const struct fb_ops rockchip_drm_fbdev_ops = {
+ 	.owner		= THIS_MODULE,
+ 	DRM_FB_HELPER_DEFAULT_OPS,
+@@ -91,6 +165,9 @@
+ 	fbi->screen_size = rk_obj->base.size;
+ 	fbi->fix.smem_len = rk_obj->base.size;
+ 
++	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE))
++		rockchip_fbdev_copy_logo(helper);
++
+ 	DRM_DEBUG_KMS("FB [%dx%d]-%d kvaddr=%p offset=%ld size=%zu\n",
+ 		      fb->width, fb->height, fb->format->depth,
+ 		      rk_obj->kvaddr,
+@@ -139,6 +216,16 @@
+ 		goto err_drm_fb_helper_fini;
+ 	}
+ 
++	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE)) {
++		ret = drm_fb_helper_restore_fbdev_mode_unlocked(helper);
++		if (ret) {
++			DRM_DEV_ERROR(dev->dev, "Failed to commit preserved fbdev - %d.\n", ret);
++			drm_fb_helper_unregister_info(helper);
++			drm_framebuffer_put(helper->fb);
++			goto err_drm_fb_helper_fini;
++		}
++	}
++
+ 	return 0;
+ 
+ err_drm_fb_helper_fini:

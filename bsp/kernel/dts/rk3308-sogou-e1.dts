@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+#include <dt-bindings/input/input.h>
+#include "rk3308.dtsi"
+
+/* Board wiring and panel bytes from stock and working LVGL 2.0 trees. */
+/ {
+	model = "Sogou E1 (RK3308B)";
+	compatible = "sogou,e1-rk3308b", "rockchip,rk3308";
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xff0c0000 console=ttyFIQ0 vt.global_cursor_default=0 snd_aloop.index=7";
+	};
+	memory@200000 {
+		device_type = "memory";
+		reg = <0 0x00200000 0 0x1fe00000>;
+	};
+	reserved-memory {
+		cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0 0x800000>;
+			linux,cma-default;
+		};
+	};
+	vcc_sys: vcc-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_sys";
+		regulator-min-microvolt = <3800000>;
+		regulator-max-microvolt = <3800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+	vcc_3v3: vcc-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+	vccio_sd: vccio-sd {
+		compatible = "regulator-gpio";
+		regulator-name = "vccio_sd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <3300000>;
+		gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
+		states = <1800000 0 3300000 1>;
+	};
+	charge-animation {
+		compatible = "rockchip,uboot-charge";
+		rockchip,uboot-charge-on = <1>;
+		rockchip,uboot-exit-charge-auto = <0>;
+		rockchip,uboot-exit-charge-level = <0>;
+		rockchip,uboot-exit-charge-voltage = <3400>;
+		rockchip,uboot-low-power-voltage = <3500>;
+		rockchip,screen-on-voltage = <3400>;
+		rockchip,auto-off-screen-interval = <10>;
+		status = "okay";
+	};
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm1 0 25000 0>;
+		brightness-levels = <0 16 32 48 64 80 96 112 128 144 160 176 192 208 224 240 255>;
+		default-brightness-level = <16>;
+	};
+	pwm_key_led: pwm-key-led {
+		compatible = "pwm-gpio";
+		gpios = <&gpio0 RK_PA7 GPIO_ACTIVE_HIGH>;
+		#pwm-cells = <3>;
+	};
+	leds {
+		compatible = "pwm-leds";
+		key_led {
+			label = "key_led";
+			pwms = <&pwm_key_led 0 5000000 0>;
+			max-brightness = <255>;
+			default-state = "off";
+		};
+	};
+	vibrator {
+		compatible = "gpio-vibrator";
+		enable-gpios = <&gpio0 RK_PC0 GPIO_ACTIVE_HIGH>;
+	};
+	adc-keys {
+		compatible = "adc-keys";
+		io-channels = <&saradc 1>;
+		io-channel-names = "buttons";
+		poll-interval = <20>;
+		keyup-threshold-microvolt = <1800000>;
+		mode { label = "mode"; linux,code = <KEY_MODE>; press-threshold-microvolt = <1130000>; };
+		play { label = "play"; linux,code = <KEY_PLAY>; press-threshold-microvolt = <901000>; };
+		micmute { label = "micmute"; linux,code = <KEY_MICMUTE>; press-threshold-microvolt = <624000>; };
+		vol-down { label = "vol-down"; linux,code = <KEY_VOLUMEDOWN>; press-threshold-microvolt = <300000>; };
+		vol-up { label = "vol-up"; linux,code = <KEY_VOLUMEUP>; press-threshold-microvolt = <18000>; };
+	};
+	sdio_pwrseq: sdio-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_enable_h>;
+		reset-gpios = <&gpio0 RK_PA2 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <200>;
+	};
+	wireless-wlan {
+		compatible = "wlan-platdata";
+		rockchip,grf = <&grf>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_wake_host>;
+		wifi_chip_type = "rtl8723ds";
+		WIFI,host_wake_irq = <&gpio0 RK_PA0 GPIO_ACTIVE_HIGH>;
+	};
+	/* Legacy rfkill-bt disabled; native serdev realtek,rtl8723ds-bt on uart4 owns BT GPIOs. */
+	wireless-bluetooth {
+		status = "disabled";
+		compatible = "bluetooth-platdata";
+		uart_rts_gpios = <&gpio4 RK_PA7 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "rts_gpio";
+		pinctrl-0 = <&uart4_rts>;
+		pinctrl-1 = <&uart4_rts_pin>;
+		BT,power_gpio = <&gpio4 RK_PB3 GPIO_ACTIVE_HIGH>;
+		BT,wake_host_irq = <&gpio4 RK_PB4 GPIO_ACTIVE_HIGH>;
+		clocks = <&cru SCLK_RTC32K>;
+		clock-names = "ext_clock";
+	};
+	dummy_pdm_codec: dummy-pdm-codec {
+		compatible = "rockchip,dummy-codec";
+		#sound-dai-cells = <0>;
+	};
+	pdm-mic-array {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "rockchip,pdm-mic-array";
+		simple-audio-card,cpu { sound-dai = <&pdm_8ch>; };
+		simple-audio-card,codec { sound-dai = <&dummy_pdm_codec>; };
+	};
+	acodec-sound {
+		compatible = "rockchip,multicodecs-card";
+		rockchip,card-name = "rockchip,rk3308-acodec";
+		rockchip,codec-hp-det;
+		rockchip,mclk-fs = <256>;
+		/* PA comes on after codec DAPM settling, before stream unmute. */
+		pa-ctl-delay-ms = <150>;
+		rockchip,pre-power-on-delay-ms = <150>;
+		rockchip,post-power-down-delay-ms = <50>;
+		rockchip,cpu = <&i2s_8ch_2>;
+		rockchip,codec = <&acodec>;
+		spk-con-gpios = <&gpio0 RK_PA5 GPIO_ACTIVE_HIGH>;
+		hp-con-gpios = <&gpio0 RK_PA1 GPIO_ACTIVE_HIGH>;
+		rockchip,audio-routing =
+			"Speaker", "LINEOUT_L",
+			"Speaker", "LINEOUT_R",
+			"Speaker", "HPOUT_L",
+			"Speaker", "HPOUT_R",
+			"Headphone", "HPOUT_L",
+			"Headphone", "HPOUT_R";
+	};
+	/* The reference trees omit the AC107 CPU DAI. See bsp/kernel/dts/README.md. */
+	ac107-sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "sogou-e1-ac107";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,mclk-fs = <256>;
+		simple-audio-card,bitclock-master = <&ac107_cpu>;
+		simple-audio-card,frame-master = <&ac107_cpu>;
+		ac107_cpu: simple-audio-card,cpu {
+			sound-dai = <&i2s_8ch_1>;
+		};
+		simple-audio-card,codec {
+			sound-dai = <&ac107>;
+			clocks = <&cru SCLK_I2S1_8CH_TX_OUT>;
+		};
+	};
+};
+
+&cpu0 { cpu-supply = <&vdd_core>; };
+&cpu0_opp_table {
+	opp-1200000000 { status = "okay"; };
+	opp-1296000000 { status = "okay"; };
+};
+&fiq_debugger { status = "okay"; };
+&dmc { status = "disabled"; };
+&io_domains {
+	status = "okay";
+	vccio0-supply = <&vcc_io>;
+	vccio1-supply = <&vcc_io>;
+	vccio2-supply = <&vcc_io>;
+	vccio3-supply = <&vcc_1v8>;
+	vccio4-supply = <&vcc_1v8>;
+	vccio5-supply = <&vccio_sd>;
+};
+&gpio0 {
+	i2c-pdn { gpio-hog; gpios = <RK_PB0 GPIO_ACTIVE_HIGH>; output-high; line-name = "i2c-pdn"; };
+	ctp-pwr-en { gpio-hog; gpios = <RK_PB5 GPIO_ACTIVE_HIGH>; output-high; line-name = "ctp-pwr-en"; };
+};
+&gpio2 {
+	key-pdn { gpio-hog; gpios = <RK_PA7 GPIO_ACTIVE_HIGH>; output-high; line-name = "key-pdn"; };
+	mic-bias { gpio-hog; gpios = <RK_PB0 GPIO_ACTIVE_HIGH>; output-high; line-name = "mic-bias"; };
+};
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+	rk816: pmic@1a {
+		compatible = "rockchip,rk816";
+		reg = <0x1a>;
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PA6 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pmic_int_l>;
+		rockchip,system-power-controller;
+		/* RK3308 GRF OS_REG0: U-Boot only honors this with PLUG_IN_STS. */
+		rockchip,poweroff-boot-mode = <&grf 0x500 0x5242c30b>;
+		wakeup-source;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#clock-cells = <1>;
+		clock-output-names = "rk816-clkout1", "rk816-clkout2";
+		extcon = <&u2phy>;
+		vcc1-supply = <&vcc_sys>;
+		vcc2-supply = <&vcc_sys>;
+		vcc3-supply = <&vcc_sys>;
+		vcc4-supply = <&vcc_sys>;
+		vcc5-supply = <&vcc_3v3>;
+		vcc6-supply = <&vcc_sys>;
+		pwrkey { status = "okay"; };
+		rtc { status = "okay"; };
+		battery {
+			compatible = "rk816-battery";
+			ocv_table = <3547 3606 3646 3679 3701 3714 3725 3741 3759 3782 3802 3810 3844 3885 3924 3979 4025 4078 4134 4193 4305>;
+			design_capacity = <2100>;
+			design_qmax = <2310>;
+			bat_res = <110>;
+			max_input_current = <2000>;
+			max_chrg_current = <1800>;
+			max_chrg_voltage = <4350>;
+			sleep_enter_current = <300>;
+			sleep_exit_current = <300>;
+			sleep_filter_current = <100>;
+			power_off_thresd = <3500>;
+			zero_algorithm_vol = <3850>;
+			max_soc_offset = <80>;
+			monitor_sec = <5>;
+			sample_res = <10>;
+			virtual_power = <0>;
+			power_dc2otg = <0>;
+			dc_det_adc = <0>;
+		};
+		regulators {
+			vdd_core: DCDC_REG1 {
+				regulator-name = "vdd_core";
+				regulator-min-microvolt = <712500>;
+				regulator-max-microvolt = <1450000>;
+				regulator-ramp-delay = <6001>;
+				regulator-initial-mode = <2>;
+				regulator-always-on; regulator-boot-on;
+				regulator-state-mem { regulator-off-in-suspend; };
+			};
+			vdd_log: DCDC_REG2 {
+				regulator-name = "vdd_logic";
+				regulator-min-microvolt = <712500>;
+				regulator-max-microvolt = <1450000>;
+				regulator-ramp-delay = <6001>;
+				regulator-initial-mode = <2>;
+				regulator-always-on; regulator-boot-on;
+				regulator-state-mem { regulator-on-in-suspend; regulator-suspend-microvolt = <1000000>; };
+			};
+			vcc_ddr: DCDC_REG3 {
+				regulator-name = "vcc_ddr";
+				regulator-initial-mode = <2>;
+				regulator-always-on; regulator-boot-on;
+			};
+			vcc_io: DCDC_REG4 {
+				regulator-name = "vcc_io";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-initial-mode = <1>;
+				regulator-always-on; regulator-boot-on;
+				regulator-state-mem { regulator-on-in-suspend; regulator-suspend-microvolt = <3000000>; };
+			};
+			vcc_1v8_codec: LDO_REG1 {
+				regulator-name = "vcc_1v8_codec";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on; regulator-boot-on;
+				regulator-state-mem { regulator-on-in-suspend; regulator-suspend-microvolt = <1800000>; };
+			};
+			vcc_1v8: LDO_REG2 {
+				regulator-name = "vcc_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on; regulator-boot-on;
+				regulator-state-mem { regulator-on-in-suspend; regulator-suspend-microvolt = <1800000>; };
+			};
+			LDO_REG3 {
+				regulator-name = "vdd_10";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on; regulator-boot-on;
+				regulator-state-mem { regulator-off-in-suspend; };
+			};
+			LDO_REG4 {
+				regulator-name = "ldo4";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-state-mem { regulator-off-in-suspend; };
+			};
+			LDO_REG5 {
+				regulator-name = "vccio_3v3";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+				regulator-state-mem { regulator-off-in-suspend; };
+			};
+			LDO_REG6 {
+				regulator-name = "ldo6";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-state-mem { regulator-off-in-suspend; };
+			};
+		};
+	};
+	ac107: ac107@36 {
+		compatible = "allwinner,sunxi-ac107", "ac107";
+		reg = <0x36>;
+		#sound-dai-cells = <0>;
+		dvcc-supply = <&vcc_1v8_codec>;
+		avcc-supply = <&vcc_3v3>;
+		ch1-pga-gain = <26>;
+		ch2-pga-gain = <26>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+	clock-frequency = <100000>;
+	touchscreen@55 {
+		compatible = "sitronix,st1633i", "sitronix,st1633";
+		reg = <0x55>;
+		interrupt-parent = <&gpio2>;
+		interrupts = <RK_PA4 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ctp_irq>;
+		/* st1232.c consumes the unnamed GPIO, not reset-gpios. */
+		gpios = <&gpio2 RK_PA5 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&gpio2 RK_PA5 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <320>;
+		touchscreen-size-y = <320>;
+		wakeup-source;
+	};
+	led-controller@45 {
+		compatible = "awinic,aw2013";
+		reg = <0x45>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		vcc-supply = <&vcc_3v3>;
+		vio-supply = <&vcc_3v3>;
+		led@0 { reg = <0>; label = "red"; led-max-microamp = <15000>; };
+		led@1 { reg = <1>; label = "green"; led-max-microamp = <15000>; };
+		led@2 { reg = <2>; label = "blue"; led-max-microamp = <15000>; };
+	};
+};
+
+/* U-Boot replaces the inherited zero range with its actual logo pool. */
+&drm_logo {
+	reg = <0 0 0 0>;
+};
+&display_subsystem {
+	status = "okay";
+	logo-memory-region = <&drm_logo>;
+};
+&route_rgb {
+	status = "okay";
+	logo,uboot = "logo.bmp";
+	logo,kernel = "logo_kernel.bmp";
+	logo,mode = "center";
+	charge_logo,mode = "center";
+	connect = <&vop_out_rgb>;
+};
+&pwm1 { status = "okay"; };
+&rgb {
+	status = "okay";
+	pinctrl-0 = <&e1_lcdc_8bit>;
+	mcu-panel {
+		bus-format = <0x101c>;
+		backlight = <&backlight>;
+		bpc = <8>;
+		width-mm = <32>;
+		height-mm = <34>;
+		enable-delay-ms = <100>;
+		reset-delay-ms = <10>;
+		prepare-delay-ms = <5>;
+		init-delay-ms = <10>;
+		unprepare-delay-ms = <5>;
+		disable-delay-ms = <20>;
+		reset-gpios = <&gpio0 RK_PC4 GPIO_ACTIVE_LOW>;
+		/* Exact byte stream from working LVGL mcu-panel (four bytes/cell). */
+		panel-init-sequence = <0x10111 0x1f0 0x10001c3 0x1f0 0x1000196 0x12a 0x1000100 0x1000100 0x1000101 0x100013f 0x12b 0x1000100 0x1000100 0x1000101 0x100013f 0x1b6 0x100018a 0x1000107 0x100013b 0x1b5 0x1000120 0x1000120 0x1000100 0x1000120 0x1b1 0x10001a0 0x1000109 0x136 0x1000148 0x1b4 0x1000100 0x1c1 0x1000100 0x1c5 0x100012e 0x121 0x1e4 0x1000131 0x1e8 0x1000140 0x1000184 0x100011b 0x100011b 0x1000110 0x1000103 0x10001b8 0x1000133 0x1e0 0x10001f0 0x1000107 0x100010c 0x100010a 0x1000108 0x1000125 0x1000137 0x1000154 0x1000150 0x1000138 0x1000114 0x1000112 0x100012f 0x100013f 0x1e1 0x10001f0 0x1000107 0x100010c 0x100010b 0x1000109 0x1000125 0x1000136 0x1000143 0x100014e 0x1000108 0x1000112 0x1000116 0x100012f 0x100013f 0x1f0 0x100013c 0x1f0 0x1000169 0x13a 0x1000106 0x100129 0x12c>;
+		panel-exit-sequence = <0xa0128 0x780110>;
+		display-timings {
+			native-mode = <&e1_timing>;
+			e1_timing: timing0 {
+				clock-frequency = <7079400>;
+				hactive = <320>; vactive = <320>;
+				hback-porch = <10>; hfront-porch = <5>;
+				vback-porch = <10>; vfront-porch = <5>;
+				hsync-len = <10>; vsync-len = <7>;
+				hsync-active = <0>; vsync-active = <0>;
+				de-active = <0>; pixelclk-active = <0>;
+			};
+		};
+	};
+};
+&vop {
+	status = "okay";
+	mcu-timing {
+		mcu-pix-total = <9>; mcu-cs-pst = <1>; mcu-cs-pend = <8>;
+		mcu-rw-pst = <2>; mcu-rw-pend = <5>; mcu-hold-mode = <1>;
+	};
+};
+
+&acodec {
+	status = "okay";
+	#sound-dai-cells = <0>;
+	rockchip,loopback-grp = <0>;
+	rockchip,hp-jack-reversed;
+	hp-ctl-gpios = <&gpio0 RK_PA1 GPIO_ACTIVE_HIGH>;
+	spk-ctl-gpios = <&gpio0 RK_PA5 GPIO_ACTIVE_HIGH>;
+};
+&i2s_8ch_2 { status = "okay"; #sound-dai-cells = <0>; };
+&i2s_8ch_1 {
+	status = "okay";
+	#sound-dai-cells = <0>;
+	rockchip,clk-trcm = <1>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2s_8ch_1_m1_mclk &i2s_8ch_1_m1_sclktx &i2s_8ch_1_m1_lrcktx &i2s_8ch_1_m1_sdi0>;
+};
+&pdm_8ch {
+	status = "okay";
+	#sound-dai-cells = <0>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pdm_m2_clk &pdm_m2_sdi0 &pdm_m2_sdi1 &pdm_m2_sdi2 &pdm_m2_sdi3>;
+};
+&saradc { status = "okay"; vref-supply = <&vcc_1v8>; };
+&tsadc {
+	status = "okay";
+	rockchip,hw-tshut-mode = <0>;
+	rockchip,hw-tshut-polarity = <1>;
+};
+/* No software-armed watchdog on a board that must stay off on battery. */
+&wdt { status = "disabled"; };
+&emmc {
+	status = "okay";
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	mmc-hs200-1_8v;
+	no-sdio; no-sd; disable-wp; non-removable;
+	vqmmc-supply = <&vcc_1v8>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&emmc_bus8 &emmc_clk &emmc_cmd>;
+};
+&sdio {
+	status = "okay";
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed; cap-sdio-irq;
+	supports-sdio; ignore-pm-notify;
+	non-removable; keep-power-in-suspend;
+	no-mmc; no-sd;
+	mmc-pwrseq = <&sdio_pwrseq>;
+};
+&uart4 {
+	status = "okay";
+	uart-has-rtscts;
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart4_xfer &uart4_cts &uart4_rts>;
+	bluetooth {
+		compatible = "realtek,rtl8723ds-bt";
+		enable-gpios = <&gpio4 RK_PB3 GPIO_ACTIVE_HIGH>;
+		host-wake-gpios = <&gpio4 RK_PB4 GPIO_ACTIVE_HIGH>;
+	};
+};
+&u2phy { status = "okay"; };
+&u2phy_otg { status = "okay"; };
+&usb20_otg {
+	status = "okay";
+	dr_mode = "peripheral";
+	g-np-tx-fifo-size = <16>;
+	g-rx-fifo-size = <256>;
+	g-tx-fifo-size = <128 128 128 128 64 64>;
+};
+
+&pinctrl {
+	pmic { pmic_int_l: pmic-int-l { rockchip,pins = <0 RK_PA6 0 &pcfg_pull_up>; }; };
+	wlan { wifi_wake_host: wifi-wake-host { rockchip,pins = <0 RK_PA0 0 &pcfg_pull_up>; }; };
+	sdio-pwrseq { wifi_enable_h: wifi-enable-h { rockchip,pins = <0 RK_PA2 0 &pcfg_pull_none>; }; };
+	ctp { ctp_irq: ctp-irq { rockchip,pins = <2 RK_PA4 0 &pcfg_pull_up>; }; };
+	lcdc-e1 {
+		/* 8-bit MCU leaves LCD d8..d17 available for I2S1 mode1. */
+		e1_lcdc_8bit: lcdc-8bit {
+			rockchip,pins = <1 RK_PA0 1 &pcfg_pull_none_4ma>, <1 RK_PA1 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA2 1 &pcfg_pull_none_4ma>, <1 RK_PA3 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA4 1 &pcfg_pull_none_4ma>, <1 RK_PA5 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA6 1 &pcfg_pull_none_4ma>, <1 RK_PA7 1 &pcfg_pull_none_4ma>,
+				<1 RK_PB0 1 &pcfg_pull_none_4ma>, <1 RK_PB1 1 &pcfg_pull_none_4ma>,
+				<1 RK_PB2 1 &pcfg_pull_none_4ma>, <1 RK_PB3 1 &pcfg_pull_none_4ma>;
+		};
+	};
+};

@@ -1,0 +1,7 @@
+config SND_SOC_AC107
+	tristate "Allwinner AC107 two-channel microphone ADC"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Single AC107 stereo microphone capture over I2S with external 256fs
+	  MCLK, used by the Sogou E1 directional microphone pair.
