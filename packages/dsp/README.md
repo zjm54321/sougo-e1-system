@@ -3,17 +3,16 @@
 C11 ALSA/RNNoise 0.2 audio engine for the RK3308 Sogou E1.
 
 ```sh
-bash packages/dsp/build.sh
-bash packages/dsp/build.sh verify
+just fetch
+just build-packages release
+just test
 ```
 
-Target outputs: `/tmp/opencode/sogou-e1-build/out/sogou-audio-dsp` and
-`/tmp/opencode/sogou-e1-build/out/lib/librnnoise.so.0`. Install respectively in
-`/opt/sogou/bin/` and `/opt/sogou/lib/`. The host test executable is
-`packages/dsp/sogou-audio-dsp-host`; its Nix libraries are only used on the host.
-Target RUNPATH is `/opt/sogou/lib`, RNNoise has no RPATH, and both require
-at most GLIBC_2.38 (the measured executable requirement remains GLIBC_2.35).
-Compilation treats every warning as an error.
+Target outputs: `${SOGOU_OUT_DIR:-<repo>/out}/sogou-audio-dsp` and
+`${SOGOU_OUT_DIR:-<repo>/out}/lib/librnnoise.so.0`. Install respectively in
+`/opt/sogou/bin/` and `/opt/sogou/lib/`. The native test uses
+`build/host/packages/dsp/sogou-audio-dsp`. The target executable and RNNoise
+library use `RUNPATH=/opt/sogou/lib`. Project C sources treat warnings as errors.
 
 ## Record or stream
 
@@ -131,10 +130,9 @@ framing, the neural delay, playback buffering and wireless transport matter.
 
 ## Focused validation
 
-`build.sh verify` runs `verify_production.py` using NumPy/SciPy in the existing
-Nix build environment. Source/test code and retained fixture/output directories
-stay under `packages/dsp/`; only the assigned target binary/library are written under
-the shared build output directory.
+`meson test -C build/host dsp-host --print-errorlogs` runs the recorder checks
+with NumPy and SciPy. `packages/dsp/verify_production.py` is a separate
+production bench.
 
 The bench reports exact commands/exit statuses in `packages/dsp/validation.log` when
 redirected there, and metrics in `packages/dsp/validation-report.json`. It checks four

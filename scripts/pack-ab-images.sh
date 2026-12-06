@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-PROJECT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-BUILD=${BUILD:-/tmp/opencode/sogou-e1-build}
-OUT=$BUILD/out
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${SOGOU_WORK_DIR:-${BUILD:-$REPO_ROOT/.work}}"
+OUT_DIR="${SOGOU_OUT_DIR:-${SOGOU_WORK_DIR:+$WORK_DIR/out}}"
+OUT_DIR="${OUT_DIR:-${BUILD:+$WORK_DIR/out}}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/out}"
+export SOGOU_WORK_DIR="$WORK_DIR" SOGOU_OUT_DIR="$OUT_DIR"
+PROJECT=$REPO_ROOT
+BUILD=$WORK_DIR
+OUT=$OUT_DIR
 ROOTFS=$BUILD/rootfs-staging
 KEYS=$PROJECT/system/keys
-if [[ ${1:-} != --nix-ready && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] && command -v nix >/dev/null; then
+if [[ ${1:-} != --nix-ready && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] &&
+    { ! command -v rauc >/dev/null || ! command -v mksquashfs >/dev/null || ! command -v mkfs.erofs >/dev/null; } &&
+    command -v nix >/dev/null; then
     exec nix shell nixpkgs#rauc nixpkgs#openssl nixpkgs#squashfsTools \
         nixpkgs#e2fsprogs nixpkgs#erofs-utils nixpkgs#python3 nixpkgs#util-linux \
         --command bash "$(readlink -f "${BASH_SOURCE[0]}")" --nix-ready "$@"
@@ -24,6 +32,15 @@ while (( $# )); do
 done
 case "$profile" in debug|release) ;; *) echo "Invalid profile: $profile" >&2; exit 2 ;; esac
 export SOGOU_PROFILE=$profile
+PROFILE=$profile
+if [[ -z ${SOGOU_BUILD_ID:-} ]]; then
+    version_env=$(bash "$REPO_ROOT/scripts/version.sh" --profile "$PROFILE" --format sh)
+else
+    version_env=$(SOGOU_BUILD_ID_OVERRIDE="$SOGOU_BUILD_ID" \
+        bash "$REPO_ROOT/scripts/version.sh" --profile "$PROFILE" --format sh)
+fi
+eval "$version_env"
+export SOGOU_BUILD_ID SOGOU_BUILD_TYPE SOGOU_BUILD_DATE SOGOU_BASE_TAG SOGOU_GIT_HASH
 if [[ $build_rootfs == 1 ]]; then
     bash "$PROJECT/scripts/build-rootfs.sh" --profile "$profile"
 fi
@@ -37,7 +54,7 @@ HOST_PATH=$PATH
 as_root() { sudo -n env PATH="$HOST_PATH" "$@"; }
 exec 9<"${BASH_SOURCE[0]}"
 flock -n 9 || { echo "Another A/B pack is running." >&2; exit 1; }
-mkdir -p "$OUT"
+mkdir -p "$BUILD" "$OUT"
 exec > >(tee "$OUT/pack-ab.log") 2>&1
 WORK=$(mktemp -d "$BUILD/ab-pack.XXXXXX")
 cleanup() {
@@ -62,6 +79,7 @@ done
 diff -qr "$OUT/apps" "$ROOTFS/opt/sogou/apps"
 python3 - "$PROJECT/system/rootfs/overlay/etc/sogou/build.prop" "$ROOTFS/etc/sogou/build.prop" "$profile" "$VERSION" <<'PY'
 from pathlib import Path
+import os
 import sys
 
 def properties(path):
@@ -71,6 +89,9 @@ def properties(path):
 expected = properties(sys.argv[1])
 expected["ro.sogou.build.type"] = "user" if sys.argv[3] == "release" else "userdebug"
 expected["ro.sogou.build.id"] = sys.argv[4]
+expected["ro.sogou.build.date"] = os.environ["SOGOU_BUILD_DATE"]
+expected["ro.sogou.build.tag"] = os.environ["SOGOU_BASE_TAG"]
+expected["ro.sogou.build.commit"] = os.environ["SOGOU_GIT_HASH"]
 if properties(sys.argv[2]) != expected:
     raise SystemExit("Staged build properties differ from the chosen profile/version")
 PY

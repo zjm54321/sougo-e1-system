@@ -2,30 +2,45 @@
 # Build only U-Boot proper: retain the stock eMMC Boot1 and trust firmware.
 set -euo pipefail
 
-PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_ROOT="${SOGOU_WORK_DIR:-${BUILD:-$REPO_ROOT/.work}}"
+PIPELINE_OUT="${SOGOU_OUT_DIR:-${SOGOU_WORK_DIR:+$BUILD_ROOT/out}}"
+PIPELINE_OUT="${PIPELINE_OUT:-${BUILD:+$BUILD_ROOT/out}}"
+PIPELINE_OUT="${PIPELINE_OUT:-$REPO_ROOT/out}"
+export SOGOU_WORK_DIR="$BUILD_ROOT" SOGOU_OUT_DIR="$PIPELINE_OUT"
+PROJECT_DIR=$REPO_ROOT
 export PROJECT_DIR
-
-if [[ ${1:-} != --inside-nix && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] && command -v nix-shell >/dev/null; then
+UBOOT_COMPILER=${UBOOT_COMPILER:-gcc}
+case "$UBOOT_COMPILER" in gcc|clang) ;; *) echo "UBOOT_COMPILER must be gcc or clang" >&2; exit 2 ;; esac
+if [[ -z ${CROSS_COMPILE:-} ]]; then
+    if command -v aarch64-unknown-linux-gnu-gcc >/dev/null; then
+        export CROSS_COMPILE=aarch64-unknown-linux-gnu-
+    else
+        export CROSS_COMPILE=aarch64-linux-gnu-
+    fi
+fi
+if [[ ${1:-} != --inside-nix && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] &&
+    { ! command -v "${CROSS_COMPILE}gcc" >/dev/null || ! command -v gcc >/dev/null || ! command -v dtc >/dev/null ||
+      { [[ $UBOOT_COMPILER == clang ]] && ! command -v clang >/dev/null; }; } &&
+    command -v nix-shell >/dev/null; then
+    export CROSS_COMPILE=aarch64-unknown-linux-gnu-
     printf -v build_command 'exec bash %q --inside-nix' "$PROJECT_DIR/scripts/build-uboot.sh"
     exec nix-shell -p stdenv.cc pkgsCross.aarch64-multiplatform.stdenv.cc \
+        llvmPackages_23.clang \
         bison flex bc openssl pkg-config dtc gnumake perl \
-        'python3.withPackages (p: [ p.pyelftools p.setuptools ])' \
+        'python3.withPackages (p: [ p.pyelftools p.setuptools p.pillow ])' \
         --run "$build_command"
 fi
-
-BUILD=${BUILD:-/tmp/opencode/sogou-e1-build}
+[[ ${1:-} != --inside-nix ]] || shift
+[[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
+BUILD=$BUILD_ROOT
 SOURCE_DIR=${UBOOT_SOURCE_DIR:-$BUILD/u-boot-rk}
 WORK_DIR=${UBOOT_WORK_DIR:-$BUILD/u-boot-work}
-OUT_DIR=${UBOOT_OUT_DIR:-$BUILD/out}
+OUT_DIR=${UBOOT_OUT_DIR:-$PIPELINE_OUT}
 STOCK_IMAGE=${UBOOT_STOCK_IMAGE:-}
-if [[ ${SOGOU_USE_SYSTEM_TOOLS:-0} == 1 ]] || ! command -v nix-shell >/dev/null; then
-    export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
-else
-    export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-unknown-linux-gnu-}
-fi
 export ARCH=arm
 export LC_ALL=C
-export KBUILD_BUILD_USER=sogou-e1 KBUILD_BUILD_HOST=nix
+export KBUILD_BUILD_USER=sogou-e1 KBUILD_BUILD_HOST=builder
 
 if [[ ! -d "$WORK_DIR" ]]; then
     cp -a -- "$SOURCE_DIR" "$WORK_DIR"
@@ -68,8 +83,21 @@ target_cflags='-std=gnu11 -Wno-error=maybe-uninitialized -Wno-error=unused-but-s
 if (( $("${CROSS_COMPILE}gcc" -dumpversion | cut -d. -f1) >= 15 )); then
     target_cflags+=' -Wno-error=enum-int-mismatch'
 fi
+# Legacy Rockchip U-Boot 2017.09 requires GCC: Clang 23 rejects its AArch64
+# -ffixed-r9 flag. Reproduce with UBOOT_COMPILER=clang; kernel always uses LLVM.
+# Use GCC for host tools too: the legacy -idirafter include ordering conflicts
+# with Nix's native Clang libc wrapper.
 make_args=("CROSS_COMPILE=$CROSS_COMPILE" "ARCH=$ARCH" "KCFLAGS=$target_cflags" \
-    "HOSTCFLAGS=-O2 -std=gnu11")
+    "HOSTCC=gcc" "HOSTCFLAGS=-O2 -std=gnu11")
+if [[ $UBOOT_COMPILER == clang ]]; then
+    clang --version
+    uboot_cc=$(command -v clang)
+    clang_prefix=$(cd "$(dirname "$uboot_cc")/.." && pwd)
+    if [[ -f $clang_prefix/nix-support/orig-cc ]]; then
+        uboot_cc="$(cat "$clang_prefix/nix-support/orig-cc")/bin/clang"
+    fi
+    make_args+=("CC=$uboot_cc --target=aarch64-linux-gnu" "HOSTCC=clang" "KCFLAGS=-std=gnu11")
+fi
 make "${make_args[@]}" -n clean > "$WORK_DIR/uboot-clean-dry-run.log"
 make "${make_args[@]}" clean
 make "${make_args[@]}" rk3308_defconfig
@@ -89,7 +117,7 @@ for option in CONFIG_ARM64=y \
 done
 
 # No SPL, DDR loader, trust.img, FIT repacking, kernel or LVGL build is needed.
-make -j"${JOBS:-$(nproc)}" "${make_args[@]}" u-boot.bin
+make -j"${JOBS:-4}" "${make_args[@]}" u-boot.bin
 grep -Fx 'CONFIG_SYS_TEXT_BASE=0x00600000' include/autoconf.mk
 tools/loaderimage --pack --uboot u-boot.bin "$OUT_DIR/uboot.img" 0x00600000 --size 1024 2
 "${CROSS_COMPILE}objdump" -d u-boot > "$WORK_DIR/uboot-disassembly.txt"
@@ -125,12 +153,12 @@ print("UBOOT_VERIFICATION=PASS (repository-only build; no stock comparison)")
 PY
 fi
 git apply --reverse --check "$PROJECT_DIR/bsp/uboot/patches/0004-sogou-e1-offline-charging.patch"
-grep -aFq 'Sogou power-on: on=%#x vb=%#x reset=%#x' u-boot.bin
+grep -aFq 'Sogou power-on: on=%#x vb=%#x sup=%#x reset=%#x' u-boot.bin
 grep -aFq 'boot mode: charging (USB power-on)' u-boot.bin
 "${CROSS_COMPILE}nm" u-boot | grep -E ' (t|T) (charge_animation_show|rk816_bat_update_get_chrg_online)$'
 python3 "$PROJECT_DIR/bsp/uboot/verify-offline-charging.py" \
     --work-tree "$WORK_DIR" --resource-image "$OUT_DIR/resource.img" \
-    --kernel-dtb "$BUILD/out/rk3308-sogou-e1.dtb" \
+    --kernel-dtb "$OUT_DIR/rk3308-sogou-e1.dtb" \
     | tee -a "$WORK_DIR/uboot-verification.txt"
 printf 'PASS offline charging patch: cleanly applied, cold/warm entry and cable-presence logic linked\n' \
     | tee -a "$WORK_DIR/uboot-verification.txt"

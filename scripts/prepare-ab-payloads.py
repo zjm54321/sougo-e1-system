@@ -14,8 +14,11 @@ import tempfile
 import zlib
 from pathlib import Path
 
-BUILD = Path(os.environ.get("BUILD", "/tmp/opencode/sogou-e1-build"))
-OUT = BUILD / "out"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BUILD = Path(os.environ.get("SOGOU_WORK_DIR") or os.environ.get("BUILD") or REPO_ROOT / ".work")
+OUT = Path(os.environ.get("SOGOU_OUT_DIR") or (
+    BUILD / "out" if os.environ.get("SOGOU_WORK_DIR") or os.environ.get("BUILD") else REPO_ROOT / "out"
+))
 ENV_SIZE = 0x8000
 BUILD_PROP = Path(__file__).resolve().parents[1] / "system/rootfs/overlay/etc/sogou/build.prop"
 
@@ -28,7 +31,7 @@ def build_id(path: Path = BUILD_PROP) -> str:
         if "=" in line and not line.startswith("#")
     )
     version = os.environ.get("SOGOU_BUILD_ID", properties["ro.sogou.build.id"])
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
+    if not re.fullmatch(r"SE1A\.[A-Za-z0-9._-]+", version):
         raise ValueError("Invalid ro.sogou.build.id")
     return version
 
@@ -140,7 +143,7 @@ def main() -> int:
         raise ValueError("Invalid RSCE second-stage image")
     (OUT / "resource.img").write_bytes(resource)
     print(f"RSCE PASS offset={offset} bytes={len(resource)}")
-    work = BUILD / "u-boot-work"
+    work = Path(os.environ.get("UBOOT_WORK_DIR") or BUILD / "u-boot-work")
     binary = (work / "u-boot.bin").read_bytes()
     packed = (OUT / "uboot.img").read_bytes()
     if packed[0x800 : 0x800 + len(binary)] != binary:

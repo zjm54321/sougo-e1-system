@@ -1,0 +1,5 @@
+[wrap-git]
+url = https://github.com/lvgl/lvgl.git
+revision = 933b2352bfec08b231e289546286aa0ef63d5ef8
+depth = 1
+patch_directory = lvgl

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native host tools and aarch64 compiler are both needed by Kbuild.
-if [[ ${1:-} != --inside-nix && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] && command -v nix >/dev/null; then
+# Use an existing LLVM environment unchanged (including nix develop).
+if [[ ${1:-} != --inside-nix && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] &&
+    { ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null || ! command -v dtc >/dev/null; } &&
+    command -v nix >/dev/null; then
     exec nix shell \
-        nixpkgs#stdenv.cc nixpkgs#pkgsCross.aarch64-multiplatform.stdenv.cc \
+        nixpkgs#llvmPackages_23.clang nixpkgs#llvmPackages_23.lld nixpkgs#llvmPackages_23.bintools \
         nixpkgs#bison nixpkgs#flex nixpkgs#bc nixpkgs#openssl \
         nixpkgs#perl nixpkgs#dtc nixpkgs#gnumake nixpkgs#pkg-config \
         nixpkgs#elfutils nixpkgs#rsync nixpkgs#openssl.dev nixpkgs#elfutils.dev \
@@ -17,43 +19,66 @@ if (( $# )); then
     exit 2
 fi
 
-PROJECT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-BUILD=${BUILD:-/tmp/opencode/sogou-e1-build}
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${SOGOU_WORK_DIR:-${BUILD:-$REPO_ROOT/.work}}"
+OUT_DIR="${SOGOU_OUT_DIR:-${SOGOU_WORK_DIR:+$WORK_DIR/out}}"
+OUT_DIR="${OUT_DIR:-${BUILD:+$WORK_DIR/out}}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/out}"
+export SOGOU_WORK_DIR="$WORK_DIR" SOGOU_OUT_DIR="$OUT_DIR"
+PROJECT=$REPO_ROOT
+BUILD=$WORK_DIR
 SOURCE=${SOURCE:-$BUILD/kernel-6.12}
 KOUT=$BUILD/kernel-out
 MODULES=$BUILD/modules
-OUT=$BUILD/out
+OUT=$OUT_DIR
 DTS=rk3308-sogou-e1
 REFERENCE=${REFERENCE:-}
 STOCK_RESOURCE=${STOCK_RESOURCE:-}
-if [[ ${SOGOU_USE_SYSTEM_TOOLS:-0} == 1 ]] || ! command -v nix >/dev/null; then
-    export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
-else
-    export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-unknown-linux-gnu-}
-fi
+export LLVM=1 LLVM_IAS=1
 export ARCH=arm64
 export LOCALVERSION=
-export HOSTCC=cc HOSTCXX=c++ HOSTPKG_CONFIG=pkg-config
+export HOSTCC=clang HOSTCXX=clang++ HOSTPKG_CONFIG=pkg-config
 export KBUILD_BUILD_USER=sogou-e1 KBUILD_BUILD_HOST=builder
 export KBUILD_BUILD_TIMESTAMP='Thu Dec 3 00:00:00 UTC 2026'
 export KCONFIG_NOTIMESTAMP=1
-if [[ ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] && command -v nix >/dev/null; then
-    OPENSSL_DEV=$(nix eval --raw nixpkgs#openssl.dev)
-    ELFUTILS_DEV=$(nix eval --raw nixpkgs#elfutils.dev)
-    export PKG_CONFIG_PATH="$OPENSSL_DEV/lib/pkgconfig:$ELFUTILS_DEV/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-fi
 
 for input in "$SOURCE/Makefile" "$PROJECT/bsp/kernel/dts/$DTS.dts" \
     "$PROJECT/bsp/kernel/config/sogou-e1.fragment"; do
     [[ -f $input ]] || { printf 'Missing input: %s\n' "$input" >&2; exit 1; }
 done
-command -v "${CROSS_COMPILE}gcc"
+command -v clang
+command -v ld.lld
+command -v llvm-objdump
 command -v "$HOSTCC"
+# Kbuild provides its own freestanding headers and --target. Nix's native
+# cc-wrapper injects libc flags (-nostdlibinc) that conflict with these flags;
+# keep that wrapper for HOSTCC, but use its original Clang for target objects.
+kernel_cc=$(command -v clang)
+clang_prefix=$(cd "$(dirname "$kernel_cc")/.." && pwd)
+if [[ -f $clang_prefix/nix-support/orig-cc ]]; then
+    kernel_cc="$(cat "$clang_prefix/nix-support/orig-cc")/bin/clang"
+    # `nix shell` adds tools to PATH but does not run pkg-config setup hooks.
+    # A full `nix develop` already supplies these host development paths.
+    if ! pkg-config --exists openssl; then
+        openssl_dev=$(nix eval --raw nixpkgs#openssl.dev)
+        export PKG_CONFIG_PATH="$openssl_dev/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+    if ! pkg-config --exists libelf; then
+        elfutils_dev=$(nix eval --raw nixpkgs#elfutils.dev)
+        export PKG_CONFIG_PATH="$elfutils_dev/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+fi
 mkdir -p "$KOUT" "$MODULES" "$OUT"
 exec > >(tee "$BUILD/build.log") 2>&1
 printf 'Kernel source: %s\n' "$(git -C "$SOURCE" rev-parse HEAD)"
+clang --version
+ld.lld --version
 
 # Install the maintained port into the disposable BSP work source, idempotently.
+if ! grep -Fq 'SCLK_UART4_SRC' "$SOURCE/include/dt-bindings/clock/rk3308-cru.h"; then
+    patch --batch --dry-run -d "$SOURCE" -p1 < "$PROJECT/bsp/kernel/drivers/rk3308-uart4-clock.patch"
+    patch --batch -d "$SOURCE" -p1 < "$PROJECT/bsp/kernel/drivers/rk3308-uart4-clock.patch"
+fi
 mkdir -p "$SOURCE/sound/soc/codecs/ac107"
 install -m644 "$PROJECT/bsp/kernel/drivers/ac107/"{ac107.c,ac107.h,Kconfig,Makefile} \
     "$SOURCE/sound/soc/codecs/ac107/"
@@ -67,14 +92,21 @@ if ! grep -Fq 'PTR_ERR_OR_ZERO(mcu_panel->enable_gpio) == -ENOENT' \
     "$SOURCE/drivers/gpu/drm/rockchip/rockchip_rgb.c"; then
     patch --batch -d "$SOURCE" -p1 < "$PROJECT/bsp/kernel/drivers/rockchip-rgb-optional-enable.patch"
 fi
-# Rebuild fbdev from BSP base so the maintained logo handoff is idempotent.
-fbdev_source=drivers/gpu/drm/rockchip/rockchip_drm_fbdev.c
-git -C "$SOURCE" show "HEAD:$fbdev_source" > "$KOUT/rockchip_drm_fbdev.c"
-patch --batch --dry-run "$KOUT/rockchip_drm_fbdev.c" < "$PROJECT/bsp/kernel/drivers/rockchip-drm-fbdev-preserve-logo.patch"
-patch --batch "$KOUT/rockchip_drm_fbdev.c" < "$PROJECT/bsp/kernel/drivers/rockchip-drm-fbdev-preserve-logo.patch"
-if ! cmp -s "$KOUT/rockchip_drm_fbdev.c" "$SOURCE/$fbdev_source"; then
-    install -m644 "$KOUT/rockchip_drm_fbdev.c" "$SOURCE/$fbdev_source"
-fi
+# Rebuild both handoff files from BSP base, including on incremental builds.
+display_stage=$KOUT/display-handoff
+mkdir -p "$display_stage/drivers/gpu/drm/rockchip"
+for name in rockchip_drm_fbdev.c rockchip_drm_vop.c; do
+    source=drivers/gpu/drm/rockchip/$name
+    git -C "$SOURCE" show "HEAD:$source" > "$display_stage/$source"
+done
+patch --batch --dry-run -d "$display_stage" -p1 < "$PROJECT/bsp/kernel/drivers/rockchip-drm-fbdev-preserve-logo.patch"
+patch --batch -d "$display_stage" -p1 < "$PROJECT/bsp/kernel/drivers/rockchip-drm-fbdev-preserve-logo.patch"
+for name in rockchip_drm_fbdev.c rockchip_drm_vop.c; do
+    source=drivers/gpu/drm/rockchip/$name
+    if ! cmp -s "$display_stage/$source" "$SOURCE/$source"; then
+        install -m644 "$display_stage/$source" "$SOURCE/$source"
+    fi
+done
 # Regenerate this one maintained codec from the BSP base so patch updates also
 # reach an already-patched disposable tree. Dry-run before replacing the source.
 git -C "$SOURCE" show HEAD:sound/soc/codecs/rk3308_codec.c > "$KOUT/rk3308_codec.c"
@@ -129,7 +161,7 @@ if ! grep -Fq 'u32 pending_key;' \
     patch --batch -d "$SOURCE" -p1 < "$PROJECT/bsp/kernel/drivers/adc-keys-debounce.patch"
 fi
 
-make_kernel() { make -C "$SOURCE" O="$KOUT" "$@"; }
+make_kernel() { make -C "$SOURCE" O="$KOUT" LLVM=1 LLVM_IAS=1 CC="$kernel_cc" "$@"; }
 if [[ ${CLEAN_BUILD:-1} == 1 ]]; then
     make_kernel -n clean > "$BUILD/kernel-clean-dry-run.log"
     make_kernel clean
@@ -163,14 +195,14 @@ release=$(make_kernel -s kernelrelease)
 [[ $release == 6.12.69-sogou-e1 ]] || { printf 'Unexpected kernel release: %s\n' "$release"; exit 1; }
 
 # Compile only this board's DTB, not the entire vendor board matrix.
-"${CROSS_COMPILE}gcc" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+"$kernel_cc" --target=aarch64-linux-gnu -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
     -I "$SOURCE/scripts/dtc/include-prefixes" \
     -I "$SOURCE/arch/arm64/boot/dts/rockchip" \
     "$PROJECT/bsp/kernel/dts/$DTS.dts" -o "$KOUT/$DTS.pp.dts"
-make_kernel -j"${JOBS:-12}" scripts_dtc
+make_kernel -j"${JOBS:-4}" scripts_dtc
 "$KOUT/scripts/dtc/dtc" -I dts -O dtb -o "$OUT/$DTS.dtb" "$KOUT/$DTS.pp.dts"
-make_kernel -j"${JOBS:-12}" Image modules
-make_kernel -j"${JOBS:-12}" INSTALL_MOD_PATH="$MODULES" INSTALL_MOD_STRIP=1 modules_install
+make_kernel -j"${JOBS:-4}" Image modules
+make_kernel -j"${JOBS:-4}" INSTALL_MOD_PATH="$MODULES" INSTALL_MOD_STRIP=1 modules_install
 cp "$KOUT/arch/arm64/boot/Image" "$OUT/Image"
 cp "$KOUT/.config" "$OUT/kernel.config"
 cp "$KOUT/System.map" "$OUT/System.map"
@@ -202,7 +234,7 @@ fi
     test -s "$modroot/modules.dep"
     rtw_module="$modroot/kernel/drivers/net/wireless/realtek/rtw88/rtw88_8723x.ko"
     test -s "$rtw_module"
-    "${CROSS_COMPILE}objdump" -dr "$rtw_module" > "$OUT/rtw88_8723x.disassembly"
+    llvm-objdump -dr --print-imm-hex "$rtw_module" > "$OUT/rtw88_8723x.disassembly"
     python3 - "$rtw_module" "$OUT/rtw88_8723x.disassembly" <<'PY'
 import pathlib
 import re
@@ -218,22 +250,29 @@ body = re.search(
 assert body, "Missing compiled efuse reader"
 code = body[1]
 assert re.search(r"\bmov\s+w\d+, #0x20\b", code), "Missing 0x20 board/XTAL default"
-defaults = re.findall(
+defaults = list(re.finditer(
     r"\bcmp\s+(w\d+), #0xff\b[^\n]*\n[^\n]*"
-    r"\bcsel\s+\1, \1, w\d+, ne\b[^\n]*\n[^\n]*\bstrb\s+\1,",
+    r"\bcsel\s+\1, (w\d+), \1, eq\b"
+    r"(?:[^\n]*\n){1,3}?[^\n]*\bstrb\s+\1,",
     code,
-)
+))
 assert len(defaults) == 2, "Missing conditional board/XTAL efuse defaults"
-# GCC folds ether_addr_copy() into little-endian 32-bit + 16-bit stores.
+for default in defaults:
+    initializers = re.findall(
+        rf"\bmov\s+{default[2]}, #(0x[0-9a-f]+)\b", code[:default.start()]
+    )
+    assert initializers[-1:] == ["0x20"], "Conditional efuse default is not 0x20"
+# LLVM folds ether_addr_copy() into little-endian 16-bit + 32-bit stores.
 mac = re.search(
     r"^\s*([0-9a-f]+):[^\n]*\bmov\s+(w\d+), #0x5302\b.*?"
-    r"\bmovk\s+\2, #0x604, lsl #16\b.*?\bstr\s+\2, \[x\d+, #\d+\].*?"
-    r"\bmov\s+\2, #0x833\b.*?\bstrh\s+\2, \[x\d+, #\d+\]",
+    r"\bmov\s+(w\d+), #0x833\b.*?\bmovk\s+\2, #0x604, lsl #16\b.*?"
+    r"\bstrh\s+\3, \[x\d+, #0x[0-9a-f]+\].*?"
+    r"\bstr\s+\2, \[x\d+, #0x[0-9a-f]+\]",
     code, re.M | re.S,
 )
 assert mac, "Missing compiled 02:53:04:06:33:08 fallback stores"
-fallback = mac[1]
-assert re.search(rf"\btbnz\s+w\d+, #0, {fallback}\b", code), "Missing multicast/ff rejection"
+fallback = f"0x{int(mac[1], 16):x}"
+assert re.search(rf"\btbnz\s+w\d+, #0x0, {fallback}\b", code), "Missing multicast/ff rejection"
 assert re.search(rf"\bcbz\s+w\d+, {fallback}\b", code), "Missing zero-MAC rejection"
 print("PASS compiled rtw88_8723x: invalid-MAC fallback 02:53:04:06:33:08 and efuse 0x20 default")
 PY
@@ -251,6 +290,21 @@ PY
     fdtget -t s "$OUT/$DTS.dtb" /chosen bootargs
     fdtget -t x "$OUT/$DTS.dtb" /memory@200000 reg
     fdtget -t x "$OUT/$DTS.dtb" /rgb/mcu-panel bus-format
+    "$KOUT/scripts/dtc/dtc" -I dtb -O dts "$OUT/$DTS.dtb" -o "$OUT/$DTS.verified.dts"
+    python3 - "$OUT/$DTS.dtb" <<'PY'
+import subprocess
+import sys
+
+def get(path, prop, kind="x"):
+    return subprocess.check_output(["fdtget", "-t", kind, sys.argv[1], path, prop], text=True).strip()
+
+sequence = get("/rgb/mcu-panel", "panel-init-sequence").split()
+assert sequence[sequence.index("136") + 1] == "1000148", "Panel MADCTL is not live-proven 0x48"
+assert get("/sdio-pwrseq", "clock-names", "s") == "ext_clock"
+assert get("/sdio-pwrseq", "clocks").split() == [get("/i2c@ff050000/pmic@1a", "phandle"), "1"]
+assert get("/i2c@ff050000/pmic@1a", "compatible", "s") == "rockchip,rk816"
+print("DISPLAY_BT_DTB=PASS: 0x136 0x1000148; sdio-pwrseq ext_clock = rk816 CLKOUT2 (index 1)")
+PY
     file "$OUT/Image" "$OUT/$DTS.dtb" "$OUT/boot.img"
     printf 'FOCUSED_VERIFICATION=PASS\n'
 } | tee "$OUT/verify-kernel.log"

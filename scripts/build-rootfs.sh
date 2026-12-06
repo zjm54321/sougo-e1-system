@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-
-readonly PROJECT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-readonly BUILD=${BUILD:-/tmp/opencode/sogou-e1-build}
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${SOGOU_WORK_DIR:-${BUILD:-$REPO_ROOT/.work}}"
+OUT_DIR="${SOGOU_OUT_DIR:-${SOGOU_WORK_DIR:+$WORK_DIR/out}}"
+OUT_DIR="${OUT_DIR:-${BUILD:+$WORK_DIR/out}}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/out}"
+export SOGOU_WORK_DIR="$WORK_DIR" SOGOU_OUT_DIR="$OUT_DIR"
+readonly PROJECT=$REPO_ROOT
+readonly BUILD=$WORK_DIR
 readonly ROOTFS=$BUILD/rootfs-staging
-readonly OUT=$BUILD/out
+readonly OUT=$OUT_DIR
 readonly OVERLAY=$PROJECT/system/rootfs/overlay
 readonly IMAGE=$OUT/rootfs.img
 readonly PRIMARY_MIRROR=https://mirrors.cernet.edu.cn/debian
@@ -12,7 +17,10 @@ readonly PRIMARY_SECURITY=https://mirrors.cernet.edu.cn/debian-security
 readonly FALLBACK_MIRROR=http://deb.debian.org/debian
 readonly FALLBACK_SECURITY=http://deb.debian.org/debian-security
 
-if [[ ${1:-} != --nix-ready && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] && command -v nix >/dev/null; then
+if [[ ${1:-} != --nix-ready && ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] &&
+    { ! command -v debootstrap >/dev/null || ! command -v mkfs.erofs >/dev/null ||
+      { ! command -v qemu-aarch64-static >/dev/null && ! command -v qemu-aarch64 >/dev/null; }; } &&
+    command -v nix >/dev/null; then
     export NIXPKGS_ALLOW_UNFREE=1
     exec nix shell --impure \
         nixpkgs#debootstrap nixpkgs#qemu-user nixpkgs#linux-firmware \
@@ -32,16 +40,32 @@ while (( $# )); do
 done
 case "$profile" in debug|release) ;; *) echo "Invalid profile: $profile" >&2; exit 2 ;; esac
 export SOGOU_PROFILE=$profile
+PROFILE=$profile
+if [[ -z ${SOGOU_BUILD_ID:-} ]]; then
+    version_env=$(bash "$REPO_ROOT/scripts/version.sh" --profile "$PROFILE" --format sh)
+else
+    # Preserve explicit IDs while obtaining the remaining live metadata.
+    version_env=$(SOGOU_BUILD_ID_OVERRIDE="$SOGOU_BUILD_ID" \
+        bash "$REPO_ROOT/scripts/version.sh" --profile "$PROFILE" --format sh)
+fi
+eval "$version_env"
+export SOGOU_BUILD_ID SOGOU_BUILD_TYPE SOGOU_BUILD_DATE SOGOU_BASE_TAG SOGOU_GIT_HASH
 sudo -n true
 exec 9<"${BASH_SOURCE[0]}"
 flock -n 9 || { echo "Another rootfs build is running." >&2; exit 1; }
-mkdir -p "$PROJECT/system/rootfs" "$OUT"
-exec > >(tee "$PROJECT/system/rootfs/$mode.log") 2>&1
+mkdir -p "$BUILD" "$OUT"
+exec > >(tee "$OUT/rootfs-$mode.log") 2>&1
 
 readonly HOST_PATH=$PATH
-if [[ ${SOGOU_USE_SYSTEM_TOOLS:-0} != 1 ]] && command -v nix >/dev/null; then
+if ! command -v qemu-aarch64-static >/dev/null; then
     readonly QEMU=$(readlink -f "$(command -v qemu-aarch64)")
-    readonly FIRMWARE=${SOGOU_FIRMWARE_DIR:-$(nix eval --impure --raw nixpkgs#linux-firmware.outPath)/lib/firmware}
+    if [[ -n ${SOGOU_FIRMWARE_DIR:-} ]]; then
+        readonly FIRMWARE=$SOGOU_FIRMWARE_DIR
+    elif [[ -d /lib/firmware/rtw88 ]]; then
+        readonly FIRMWARE=/lib/firmware
+    else
+        readonly FIRMWARE=$(nix eval --impure --raw nixpkgs#linux-firmware.outPath)/lib/firmware
+    fi
     readonly NIX_QEMU=1
 else
     readonly QEMU=$(readlink -f "$(command -v qemu-aarch64-static)")
@@ -112,7 +136,7 @@ apply_overlay() {
     if [[ ! -s $PROJECT/system/keys/rauc-ca.cert.pem ]]; then
         bash "$PROJECT/scripts/prepare-rauc-keys.sh"
     fi
-    as_root cp -r --preserve=mode,timestamps --no-preserve=ownership "$OVERLAY/." "$ROOTFS/"
+    as_root cp -a --no-preserve=ownership --remove-destination "$OVERLAY/." "$ROOTFS/"
     as_root install -D -m 0644 "$PROJECT/system/keys/rauc-ca.cert.pem" "$ROOTFS/etc/rauc/keyring.pem"
     as_root install -D -m 0755 "$OUT/umtprd" "$ROOTFS/usr/local/sbin/umtprd"
     as_root install -D -m 0755 "$OUT/sogou-m3-ui" "$ROOTFS/opt/sogou/sogou-m3-ui"
@@ -161,6 +185,14 @@ apply_overlay() {
     as_root mkdir -p "$ROOTFS/etc/systemd/system/multi-user.target.wants" \
         "$ROOTFS/etc/systemd/system/poweroff.target.wants" "$ROOTFS/etc/systemd/system/halt.target.wants"
     as_root rm -f "$ROOTFS/etc/systemd/system/multi-user.target.wants/sogou-boot-diag.service"
+    # The final system-shutdown hook owns haptics. Remove stale oneshot
+    # units and enable links when repacking an older existing rootfs.
+    for legacy in "$ROOTFS"/etc/systemd/system/sogou-*haptic.service \
+        "$ROOTFS"/etc/systemd/system/{poweroff,halt}.target.wants/sogou-*haptic.service; do
+        [[ -e $legacy || -L $legacy ]] || continue
+        printf 'Removing obsolete haptic unit/link: %s\n' "$legacy"
+        as_root rm -f -- "$legacy"
+    done
     # Repack must also remove the old resident Python daemon and its enable.
     as_root rm -f "$ROOTFS/etc/systemd/system/multi-user.target.wants/sogou-battery-guard.service" \
         "$ROOTFS/etc/systemd/system/sogou-battery-guard.service" "$ROOTFS/usr/local/sbin/sogou-battery-guard"
@@ -168,10 +200,6 @@ apply_overlay() {
         sogou-usb-gadget sogou-m3-ui sogou-ssh-policy rauc-mark-good sogou-rauc-mark-good; do
         [[ -f $ROOTFS/etc/systemd/system/$service.service ]] || continue
         as_root ln -snf "../$service.service" "$ROOTFS/etc/systemd/system/multi-user.target.wants/$service.service"
-    done
-    for target in poweroff halt; do
-        as_root ln -snf ../sogou-shutdown-haptic.service \
-            "$ROOTFS/etc/systemd/system/$target.target.wants/sogou-shutdown-haptic.service"
     done
     # Debian adbd.service creates its own g1 gadget and competes for the UDC.
     # Only sogou-usb-gadget may configure it; sogou-adbd runs the daemon alone.
@@ -199,20 +227,16 @@ apply_overlay() {
 }
 
 configure_profile() {
-    local build_type=userdebug storage=persistent
-    [[ $profile != release ]] || { build_type=user; storage=volatile; }
+    local build_type=$SOGOU_BUILD_TYPE storage=persistent
+    [[ $profile != release ]] || storage=volatile
     # Edit only staging: the checked-in properties remain the local debug defaults.
-    as_root sed -i '/^ro\.sogou\.build\.type=/d' "$ROOTFS/etc/sogou/build.prop"
-    printf 'ro.sogou.build.type=%s\n' "$build_type" |
+    [[ $SOGOU_BUILD_ID =~ ^SE1A\.[A-Za-z0-9._-]+$ ]] || {
+        echo "Invalid SOGOU_BUILD_ID: $SOGOU_BUILD_ID" >&2; exit 2;
+    }
+    as_root sed -i '/^ro\.sogou\.build\.\(id\|type\|date\|tag\|commit\)=/d' "$ROOTFS/etc/sogou/build.prop"
+    printf 'ro.sogou.build.id=%s\nro.sogou.build.type=%s\nro.sogou.build.date=%s\nro.sogou.build.tag=%s\nro.sogou.build.commit=%s\n' \
+        "$SOGOU_BUILD_ID" "$SOGOU_BUILD_TYPE" "$SOGOU_BUILD_DATE" "$SOGOU_BASE_TAG" "$SOGOU_GIT_HASH" |
         as_root tee -a "$ROOTFS/etc/sogou/build.prop" >/dev/null
-    if [[ -n ${SOGOU_BUILD_ID:-} ]]; then
-        [[ $SOGOU_BUILD_ID =~ ^SE1A\.[A-Za-z0-9._-]+$ ]] || {
-            echo "Invalid SOGOU_BUILD_ID: $SOGOU_BUILD_ID" >&2; exit 2;
-        }
-        as_root sed -i '/^ro\.sogou\.build\.id=/d' "$ROOTFS/etc/sogou/build.prop"
-        printf 'ro.sogou.build.id=%s\n' "$SOGOU_BUILD_ID" |
-            as_root tee -a "$ROOTFS/etc/sogou/build.prop" >/dev/null
-    fi
     printf '[Journal]\nStorage=%s\nSystemMaxUse=64M\nRuntimeMaxUse=16M\n' "$storage" |
         as_root tee "$ROOTFS/etc/systemd/journald.conf.d/10-sogou.conf" >/dev/null
     as_root mkdir -p "$ROOTFS/var/lib/sogou" "$ROOTFS/var/lib/bluetooth" \
@@ -300,7 +324,11 @@ install_bt_aliases() {
     local name source
     for name in fw config; do
         source=rtlbt/rtl8723d_$name
-        if as_root test -s "$ROOTFS/usr/lib/firmware/$source"; then
+        if [[ $name == fw ]]; then
+            # Public project-9 patches support the UART RTL8723DS. Do not
+            # inherit proprietary firmware from an older staging tree.
+            source=rtl8723d_fw.bin
+        elif as_root test -s "$ROOTFS/usr/lib/firmware/$source"; then
             source=../$source
         else
             source=rtl8723d_$name.bin
@@ -423,6 +451,8 @@ for firmware in rtw88/rtw8723d_fw.bin rtl_bt/rtl8723d_fw.bin rtl_bt/rtl8723d_con
 done
 # The generic firmware package's 10-byte config is not the E1 UART contract.
 # This approved 51-byte board-only configuration is a checked-in input.
+# UART entry 0x000c retains 0x04928002 (1.5 Mbps), with data[12] BIT(2)
+# cleared: this board's H5 transport stalls fc20 with host RTS/CTS enabled.
 source=$OVERLAY/usr/lib/firmware/rtlbt/rtl8723d_config
 [[ $(stat -c %s "$source") == 51 ]] || {
     echo "Missing 51-byte repository RTL8723D UART config: $source" >&2; exit 1;
@@ -550,7 +580,7 @@ if [[ $profile == release ]]; then
         echo "Compressed EROFS exceeds the 1.2 GiB raw-image limit." >&2; exit 1;
     }
     printf 'ROOTFS_PROFILE=release\nROOTFS_FILESYSTEM=erofs\nFSCK_EROFS_EXIT_STATUS=0\nKERNEL_RELEASE=%s\nROOTFS_VERIFICATION=PASS\n' \
-        "$release" | tee "$PROJECT/system/rootfs/verification.log"
+        "$release" | tee "$OUT/rootfs-verification.log"
 else
     truncate -s "$((size_mib * MIB))" "$IMAGE"
     as_root mke2fs -F -t ext4 -b 4096 -L ROOTFS_A -m 0 -N 65536 \
@@ -602,7 +632,7 @@ else
     printf 'FREE_BYTES=%s\n' "$((free_blocks * 4096))"
     echo "KERNEL_RELEASE=$release"
     echo 'ROOTFS_VERIFICATION=PASS'
-} | tee "$PROJECT/system/rootfs/verification.log"
+} | tee "$OUT/rootfs-verification.log"
 fi
 python3 "$PROJECT/scripts/prepare-ab-payloads.py" --profile "$profile" \
     --build-prop "$ROOTFS/etc/sogou/build.prop" --print-build-id > "$OUT/build-id"

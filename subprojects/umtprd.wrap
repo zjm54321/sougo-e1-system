@@ -1,0 +1,5 @@
+[wrap-git]
+url = https://github.com/viveris/uMTP-Responder.git
+revision = 8f20c6f8d47d1057c9793aa23bd0a678d54084e3
+depth = 1
+patch_directory = umtprd

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-PROJECT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK_DIR="${SOGOU_WORK_DIR:-${BUILD:-$REPO_ROOT/.work}}"
+PROJECT=$REPO_ROOT
 KEYS=$PROJECT/system/keys
-mkdir -p "$KEYS"
-WORK=$(mktemp -d /tmp/opencode/sogou-rauc-pki.XXXXXX)
-trap 'rm -f "$WORK/"*; rmdir "$WORK"' EXIT
+mkdir -p "$KEYS" "$WORK_DIR"
+WORK=$(mktemp -d "$WORK_DIR/rauc-pki.XXXXXX")
+trap 'find "$WORK" -maxdepth 1 -type f -print -delete; rmdir "$WORK"' EXIT
 ca_cert="$KEYS/rauc-ca.cert.pem"
 ca_key="$KEYS/rauc-ca.key.pem"
 cert="$KEYS/rauc-release.cert.pem"

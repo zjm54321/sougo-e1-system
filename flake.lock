@@ -1,0 +1,99 @@
+{
+  "nodes": {
+    "lvgl": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1778501619,
+        "narHash": "sha256-39U3Pxto6iU3UvETWw+BsmWU/eneSOZQOaP0r8HNCKU=",
+        "owner": "lvgl",
+        "repo": "lvgl",
+        "rev": "933b2352bfec08b231e289546286aa0ef63d5ef8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "lvgl",
+        "repo": "lvgl",
+        "rev": "933b2352bfec08b231e289546286aa0ef63d5ef8",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796087880,
+        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "rnnoise": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1713143257,
+        "narHash": "sha256-Qaf+0iOprq7ILRWNRkBjsniByctRa/lFVqiU5ZInF/Q=",
+        "owner": "xiph",
+        "repo": "rnnoise",
+        "rev": "904a876dce1f9ab8860c0a5000ed151f9f6eef58",
+        "type": "github"
+      },
+      "original": {
+        "owner": "xiph",
+        "repo": "rnnoise",
+        "rev": "904a876dce1f9ab8860c0a5000ed151f9f6eef58",
+        "type": "github"
+      }
+    },
+    "rnnoiseFix": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1713231592,
+        "narHash": "sha256-UapkQu50YFyry8h3pjM392AgwIFo878ZrLUu12I/NG0=",
+        "owner": "xiph",
+        "repo": "rnnoise",
+        "rev": "372f7b4b76cde4ca1ec4605353dd17898a99de38",
+        "type": "github"
+      },
+      "original": {
+        "owner": "xiph",
+        "repo": "rnnoise",
+        "rev": "372f7b4b76cde4ca1ec4605353dd17898a99de38",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "lvgl": "lvgl",
+        "nixpkgs": "nixpkgs",
+        "rnnoise": "rnnoise",
+        "rnnoiseFix": "rnnoiseFix",
+        "umtprd": "umtprd"
+      }
+    },
+    "umtprd": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793814338,
+        "narHash": "sha256-04GuvllUbq+8raFOolbA7HGrbZhKdVvJ/DY2sIF2vPo=",
+        "owner": "viveris",
+        "repo": "uMTP-Responder",
+        "rev": "8f20c6f8d47d1057c9793aa23bd0a678d54084e3",
+        "type": "github"
+      },
+      "original": {
+        "owner": "viveris",
+        "repo": "uMTP-Responder",
+        "rev": "8f20c6f8d47d1057c9793aa23bd0a678d54084e3",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

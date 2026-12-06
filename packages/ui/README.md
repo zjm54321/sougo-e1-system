@@ -7,17 +7,15 @@ Material navigation bar. English Montserrat labels and LVGL symbol glyphs only.
 ## Build and preview
 
 ```sh
-cd /home/ming/sogou-e1-debian13/packages/ui
-bash build.sh cross
-bash build.sh host
+just fetch
+just build-packages release
+just test
 ```
 
-LVGL is read from `/tmp/opencode/sogou-e1-build/lvgl` and never modified.
-Override `LVGL_DIR`, `UI_OUT`, or `UI_JOBS` as needed. Target executable:
-`/tmp/opencode/sogou-e1-build/out/sogou-m3-ui`. The build script clears Nix
-RPATH injection and sets `/lib/ld-linux-aarch64.so.1` for standard Debian.
-Only libc / libm / libpthread are runtime libraries. RUNPATH is removed with
-`patchelf` after linking; the target never needs a Nix store.
+Meson reads LVGL from `.work/lvgl` (override with `SOGOU_WORK_DIR`).
+The target executable is installed to `out/sogou-m3-ui` (override with
+`SOGOU_OUT_DIR`). The AArch64 build uses Debian's
+`/lib/ld-linux-aarch64.so.1` with `RUNPATH=/opt/sogou/lib`.
 
 Host smoke test writes `m3_preview.ppm`, previews of each of the four pages,
 and `m3_preview_light.ppm` in the output directory. These are real LVGL
@@ -25,7 +23,7 @@ software-rendered frames, with clearly identified mock telemetry on hardware
 pages; smoke mode never opens inputs, writes sysfs, runs helpers or power actions.
 
 ```sh
-sogou-m3-ui --smoke-test --page 1 --preview /tmp/hardware.ppm
+build/host/packages/ui/sogou-m3-ui --smoke-test --page 1 --preview /tmp/hardware.ppm
 sogou-m3-ui --light                 # live device, light palette
 ```
 

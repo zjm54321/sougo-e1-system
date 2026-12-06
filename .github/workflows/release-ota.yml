@@ -2,216 +2,244 @@ name: Build and release signed Sogou E1 OTA
 
 on:
   push:
-    tags:
-      - 'SE1A.*'
+    tags: ['SE1A.*']
   workflow_dispatch:
     inputs:
       profile:
-        description: 'Rootfs profile (release = read-only EROFS; debug = writable ext4)'
+        description: 'release = read-only EROFS; debug = writable ext4'
         type: choice
-        options:
-          - release
-          - debug
-        default: release
+        options: [release, debug, both]
+        default: both
         required: true
+      auto_tag:
+        description: 'Create the next daily SE1A tag and publish a GitHub Release'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-ota-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-sign-release:
-    runs-on: ubuntu-24.04
+  identity:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      profiles: ${{ steps.meta.outputs.profiles }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select profiles and optional automatic tag
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          PROFILE: ${{ inputs.profile || 'both' }}
+          AUTO_TAG: ${{ inputs.auto_tag }}
+        run: |
+          set -euo pipefail
+          if [[ $PROFILE == both ]]; then
+            echo 'profiles=["release","debug"]' >> "$GITHUB_OUTPUT"
+          else
+            printf 'profiles=["%s"]\n' "$PROFILE" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ $EVENT == push ]]; then
+            tag=$GITHUB_REF_NAME
+            publish=true
+          elif [[ $AUTO_TAG == true ]]; then
+            tag=$(bash scripts/version.sh --field next_tag)
+            [[ $tag =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+            publish=true
+          else
+            tag=$(bash scripts/version.sh --field tag)
+            publish=false
+          fi
+          [[ $tag =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
+          printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: identity
+    runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.identity.outputs.profiles) }}
     env:
-      BUILD: /tmp/opencode/sogou-e1-build
+      SOGOU_WORK_DIR: ${{ github.workspace }}/.work
+      SOGOU_OUT_DIR: ${{ github.workspace }}/out
       SOGOU_USE_SYSTEM_TOOLS: '1'
-      SOGOU_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'release' }}
+      SOGOU_PROFILE: ${{ matrix.profile }}
+      SOGOU_TAG_OVERRIDE: ${{ needs.identity.outputs.tag }}
+      SOGOU_LLVM_VERSION: '23'
       CROSS_COMPILE: aarch64-linux-gnu-
-      CC: aarch64-linux-gnu-gcc
+      JOBS: '4'
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - name: Check out system sources
-        uses: actions/checkout@v4
-
-      - name: Set immutable build identity
-        id: meta
-        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Ubuntu native Tier-1 and LLVM 23 toolchain
         run: |
-          set -Eeuo pipefail
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            build_id=$GITHUB_REF_NAME
-          else
-            printf -v build_id 'SE1A.%s.%03d' "$(date -u +%y%m%d)" "$GITHUB_RUN_NUMBER"
-          fi
-          [[ $build_id =~ ^SE1A\.[A-Za-z0-9._-]+$ ]]
-          printf 'build_id=%s\n' "$build_id" >> "$GITHUB_OUTPUT"
-          printf 'SOGOU_BUILD_ID=%s\n' "$build_id" >> "$GITHUB_ENV"
-          mkdir -p "$BUILD/out"
-
-      - name: Install Ubuntu native and AArch64 build dependencies
-        shell: bash
-        run: |
-          set -Eeuo pipefail
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            debootstrap qemu-user-static binfmt-support erofs-utils e2fsprogs \
-            rauc squashfs-tools device-tree-compiler bison flex bc libssl-dev \
-            libelf-dev python3 python3-pil python3-fonttools python3-brotli \
-            python3-yaml python3-pyelftools python3-setuptools fonts-noto-cjk \
-            lz4 zlib1g-dev libasound2-dev linux-firmware kmod file patchelf \
-            rsync pkg-config curl wget git openssl xz-utils zstd util-linux \
-            autoconf automake libtool gettext ca-certificates
-          # Ubuntu's arm64 packages are on ports.ubuntu.com, not the amd64 mirror.
-          sudo dpkg --add-architecture arm64
-          sudo python3 - <<'PY'
-          from pathlib import Path
-          path = Path("/etc/apt/sources.list.d/ubuntu.sources")
-          text = path.read_text()
-          stanzas = []
-          for stanza in text.strip().split("\n\n"):
-              lines = [line for line in stanza.splitlines() if not line.startswith("Architectures:")]
-              lines.append("Architectures: amd64")
-              stanzas.append("\n".join(lines))
-          path.write_text("\n\n".join(stanzas) + "\n")
-          PY
-          printf '%s\n' \
-            'deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports noble main universe restricted multiverse' \
-            'deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe restricted multiverse' \
-            'deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports noble-security main universe restricted multiverse' \
-            | sudo tee /etc/apt/sources.list.d/sogou-arm64.list >/dev/null
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            meson ninja-build debootstrap qemu-user-static binfmt-support \
+            erofs-utils e2fsprogs rauc squashfs-tools device-tree-compiler \
+            bison flex bc libssl-dev libelf-dev python3 python3-pil \
+            python3-pyelftools python3-setuptools python3-numpy python3-scipy lz4 zlib1g-dev libasound2-dev \
+            linux-firmware kmod file patchelf rsync pkg-config curl wget git \
+            openssl xz-utils zstd util-linux autoconf automake libtool gettext \
+            ca-certificates gnupg cpio dosfstools parted libubootenv-tool
+          . /etc/os-release
+          curl --fail --location https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/llvm.gpg >/dev/null
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm23.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zlib1g-dev:arm64 libasound2-dev:arm64
+          sudo apt-get install -y clang-23 lld-23 llvm-23
+          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+          # Cross libraries reside on Ubuntu ports; constrain native sources.
+          sudo dpkg --add-architecture arm64
+          sudo sed -i '/^Architectures:/d; /^Types:/a Architectures: amd64' \
+            /etc/apt/sources.list.d/ubuntu.sources
+          for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
+            echo "deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports $suite main universe restricted multiverse"
+          done | sudo tee /etc/apt/sources.list.d/sogou-arm64.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev:arm64 libasound2-dev:arm64
 
-      - name: Fetch and verify locked upstream commits
-        shell: bash
+      - name: Compute immutable profile identity before generated artifacts
+        id: meta
         run: |
-          set -Eeuo pipefail
-          source sources.lock
-          fetch_locked() {
-            local repo=$1 revision=$2 target=$3
-            [[ $revision =~ ^[0-9a-f]{40}$ ]]
-            git init "$target"
-            git -C "$target" remote add origin "$repo"
-            git -C "$target" fetch --depth=1 origin "$revision"
-            git -C "$target" checkout --detach FETCH_HEAD
-            [[ $(git -C "$target" rev-parse HEAD) == "$revision" ]]
-          }
-          fetch_locked "$UBOOT_REPO" "$UBOOT_REV" "$BUILD/u-boot-rk"
-          fetch_locked "$KERNEL_REPO" "$KERNEL_REV" "$BUILD/kernel-6.12"
-          fetch_locked "$LVGL_REPO" "$LVGL_REV" "$BUILD/lvgl"
-          fetch_locked "$UMTPRD_REPO" "$UMTPRD_REV" "$BUILD/uMTP-Responder"
-          fetch_locked "$RNNOISE_REPO" "$RNNOISE_REV" "$BUILD/rnnoise"
-
-      - name: Syntax-check build entrypoints
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for script in scripts/*.sh packages/dsp/build.sh packages/bootanim/build.sh packages/minimal/build.sh; do
-            bash -n "$script"
+          set -euo pipefail
+          version_env=$(bash scripts/version.sh --profile "$SOGOU_PROFILE" --format sh)
+          eval "$version_env"
+          for name in SOGOU_BASE_TAG SOGOU_GIT_HASH SOGOU_PROFILE SOGOU_BUILD_TYPE SOGOU_BUILD_DATE SOGOU_BUILD_ID; do
+            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
           done
-          bash -n system/rootfs/overlay/usr/local/sbin/sogou-ssh-ctl
-          python3 -m py_compile scripts/prepare-ab-payloads.py
-          python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/release-ota.yml"))'
+          build_date=${SOGOU_BUILD_DATE//-/}
+          printf 'SOGOU_DATE_YYMMDD=%s\n' "${build_date:2}" >> "$GITHUB_ENV"
+          printf 'build_id=%s\n' "$SOGOU_BUILD_ID" >> "$GITHUB_OUTPUT"
+          clang --version
+          ld.lld --version
+          meson --version
 
-      - name: Build U-Boot and Linux 6.12.69 with repository boot resources
-        shell: bash
+      - name: Fetch exact BSP sources and verify shell entrypoints
         run: |
-          set -Eeuo pipefail
-          export JOBS="$(nproc)"
-          bash scripts/build-uboot.sh
+          set -euo pipefail
+          bash scripts/fetch-sources.sh
+          for script in scripts/*.sh; do bash -n "$script"; done
+
+      - name: Run native LLVM 23 Meson tests
+        run: |
+          set -euo pipefail
+          meson setup build/host --native-file cross/native-clang23.ini \
+            -Dprofile=debug -Denable_host_tests=true -Denable_asan_ubsan=true
+          meson compile -C build/host -j "$JOBS"
+          meson test -C build/host --num-processes 1 --print-errorlogs
+
+      - name: Build Tier-1 packages directly with Meson
+        run: |
+          set -euo pipefail
+          meson setup "build/aarch64-$SOGOU_PROFILE" --cross-file cross/aarch64-linux-clang23.ini \
+            --native-file cross/native-clang23.ini --prefix=/ --libdir=lib -Dprofile="$SOGOU_PROFILE" \
+            -Dbuild_id="$SOGOU_BUILD_ID" -Denable_host_tests=false -Denable_asan_ubsan=false
+          meson compile -C "build/aarch64-$SOGOU_PROFILE" -j "$JOBS"
+          meson install -C "build/aarch64-$SOGOU_PROFILE" --destdir "$SOGOU_OUT_DIR" --no-rebuild --strip
+
+      - name: Build LLVM kernel and legacy GCC U-Boot directly
+        run: |
+          set -euo pipefail
           bash scripts/build-kernel.sh
+          bash scripts/build-uboot.sh
+          grep -F 'FOCUSED_VERIFICATION=PASS' out/verify-kernel.log
+          strings .work/kernel-out/vmlinux | grep 'Linux version .*clang version 23'
 
-      - name: Build RNNoise, DSP, boot animation, minimal init and MTP responder
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          export JOBS="$(nproc)"
-          bash packages/dsp/build.sh cross
-          bash packages/bootanim/build.sh
-          bash packages/minimal/build.sh
-          make -C "$BUILD/uMTP-Responder" -j"$JOBS" CC=aarch64-linux-gnu-gcc
-          install -m 0755 "$BUILD/uMTP-Responder/umtprd" "$BUILD/out/umtprd"
+      - name: Build Debian 13 profile
+        run: bash scripts/build-rootfs.sh --profile "$SOGOU_PROFILE"
 
-      - name: Build modular Wear OS 6 UI using system cross-tools
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          # Generated font_cjk.c/.h are checked-in build inputs. If regeneration
-          # is needed, the designer-owned generator uses system Noto CJK fonts.
-          test -s packages/ui/libm3/font_cjk.c
-          test -s packages/ui/libm3/font_cjk.h
-          make -C packages/ui -j"$(nproc)" CC=aarch64-linux-gnu-gcc \
-            LVGL_DIR="$BUILD/lvgl" OUT_ROOT="$BUILD/out" \
-            BUILD_DIR=build/aarch64 RPATH_DIR=/opt/sogou/lib \
-            EXTRA_LDFLAGS="-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1" all
-
-      - name: Build Debian 13 rootfs with selected profile
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test -s system/keys/rauc-ca.cert.pem
-          bash scripts/build-rootfs.sh --profile "$SOGOU_PROFILE"
-
-      - name: Sign and verify OTA bundle
-        shell: bash
+      - name: Sign and verify OTA with the existing device trust anchor
         env:
           RAUC_SIGNING_KEY_PEM: ${{ secrets.RAUC_SIGNING_KEY_PEM }}
           RAUC_SIGNING_KEY: ${{ github.workspace }}/system/keys/rauc-signing.key.pem
           RAUC_SIGNING_CERT: ${{ github.workspace }}/system/keys/rauc-release.cert.pem
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
           cleanup_key() {
             if [[ -f "$RAUC_SIGNING_KEY" && ! -L "$RAUC_SIGNING_KEY" ]]; then
               shred --remove=unlink -- "$RAUC_SIGNING_KEY"
             fi
           }
           trap cleanup_key EXIT
-          [[ -n $RAUC_SIGNING_KEY_PEM ]] || { echo "RAUC_SIGNING_KEY_PEM is required." >&2; exit 1; }
+          [[ -n $RAUC_SIGNING_KEY_PEM ]] || { echo "RAUC_SIGNING_KEY_PEM is required" >&2; exit 1; }
           [[ ! -e $RAUC_SIGNING_KEY && ! -L $RAUC_SIGNING_KEY ]]
           (umask 077; printf '%s\n' "$RAUC_SIGNING_KEY_PEM" > "$RAUC_SIGNING_KEY")
           unset RAUC_SIGNING_KEY_PEM
-          test -s "$RAUC_SIGNING_CERT"
           bash scripts/prepare-rauc-keys.sh
-          bash scripts/pack-ab-images.sh --ota-only --profile "$SOGOU_PROFILE"
+          bash scripts/pack-ab-images.sh --profile "$SOGOU_PROFILE" --ota-only
           rauc info --confopt=keyring:check-purpose=codesign \
-            --keyring system/keys/rauc-ca.cert.pem "$BUILD/out/sogou-e1-$SOGOU_BUILD_ID.raucb"
-          (cd "$BUILD/out"; sha256sum -c "sogou-e1-$SOGOU_BUILD_ID.raucb.sha256")
+            --keyring system/keys/rauc-ca.cert.pem "out/sogou-e1-$SOGOU_BUILD_ID.raucb"
+          mkdir -p out/release
+          cp "out/sogou-e1-$SOGOU_BUILD_ID.raucb" out/release/
+          (cd out/release; sha256sum *.raucb > "SHA256SUMS-$SOGOU_PROFILE")
 
-      - name: Remove signer even if a previous step failed
+      - name: Remove signer after any failure
         if: always()
-        shell: bash
         run: |
-          set -Eeuo pipefail
           key="$GITHUB_WORKSPACE/system/keys/rauc-signing.key.pem"
-          if [[ -f $key && ! -L $key ]]; then
-            shred --remove=unlink -- "$key"
-          fi
+          if [[ -f $key && ! -L $key ]]; then shred --remove=unlink -- "$key"; fi
 
-      - name: Retain repository-only A/B payloads
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: sogou-e1-${{ steps.meta.outputs.build_id }}-${{ env.SOGOU_PROFILE }}-ab
+          name: ota-${{ matrix.profile }}
+          if-no-files-found: error
+          compression-level: 0
+          path: out/release/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sogou-e1-${{ steps.meta.outputs.build_id }}-ab
           if-no-files-found: error
           compression-level: 0
           path: |
-            /tmp/opencode/sogou-e1-build/out/boot_a.img
-            /tmp/opencode/sogou-e1-build/out/rootfs_a.img
-            /tmp/opencode/sogou-e1-build/out/resource.img
-            /tmp/opencode/sogou-e1-build/out/uboot.img
+            out/boot_a.img
+            out/rootfs_a.img
+            out/resource.img
+            out/uboot.img
 
-      - name: Publish verified GitHub Release
-        uses: softprops/action-gh-release@v2
+  publish:
+    needs: [identity, build]
+    if: needs.identity.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          tag_name: ${{ steps.meta.outputs.build_id }}
+          pattern: ota-*
+          merge-multiple: true
+          path: release
+      - name: Combine and verify checksums
+        run: |
+          cd release
+          cat SHA256SUMS-* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.identity.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Sogou E1 ${{ steps.meta.outputs.build_id }} (${{ env.SOGOU_PROFILE }})
+          name: Sogou E1 ${{ needs.identity.outputs.tag }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            /tmp/opencode/sogou-e1-build/out/sogou-e1-${{ steps.meta.outputs.build_id }}.raucb
-            /tmp/opencode/sogou-e1-build/out/sogou-e1-${{ steps.meta.outputs.build_id }}.raucb.sha256
+            release/*.raucb
+            release/SHA256SUMS
