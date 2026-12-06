@@ -5,6 +5,17 @@ uncompressed 24-bit BMPs. `bsp/kernel/drivers/pack_boot.py` prefers each custom 
 falls back to its stock resource if absent; a missing stock Loader logo is
 optional. U-Boot's Loader display is best-effort and never gates Rockusb.
 
+All ten repository BMPs are **true-RGB source images**. The packer swaps their
+red/blue channels exactly once when building RSCE: RK3308 VOP Lite ignores the
+24-bit BMP `rb_swap` setting with the panel's RGB MADCTL (`0x36=0x40`).
+Linux XRGB8888 and SBA RGB565 keep their normal channel order.
+`logo.bmp` is expanded from SBA frame 0; `logo_loader.bmp` is the exact
+`logo_loader_320.png`, not a redraw. Restore those two sources with:
+
+```sh
+nix-shell -p python3Packages.pillow --run 'python3 bsp/assets/boot_logo/restore_approved_logos.py'
+```
+
 ## `boot_anim.sba` (SBA1)
 
 All integers are little-endian. The 16-byte header is:

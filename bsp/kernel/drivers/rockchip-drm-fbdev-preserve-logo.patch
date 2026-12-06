@@ -108,3 +108,59 @@
  	return 0;
  
  err_drm_fb_helper_fini:
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+@@ -5002,6 +5002,45 @@
+ 	synchronize_irq(vop->irq);
+ }
+ 
++static void vop_mcu_resync_loader_gram(struct drm_crtc *crtc,
++				     struct drm_atomic_state *state)
++{
++	struct vop *vop = to_vop(crtc);
++	struct drm_plane_state *old = drm_atomic_get_old_plane_state(state,
++								   crtc->primary);
++	struct drm_framebuffer *fb = crtc->primary->state->fb;
++	unsigned long flags;
++	static const u8 window[] = { 0x00, 0x00, 0x01, 0x3f };
++	unsigned int axis, i;
++
++	if (!of_machine_is_compatible("sogou,e1-rk3308b") ||
++	    !vop->mcu_timing.mcu_pix_total || !old || !old->fb ||
++	    !old->fb->obj[0] || !fb || !fb->obj[0] ||
++	    to_rockchip_obj(old->fb->obj[0])->buf_type != ROCKCHIP_GEM_BUF_TYPE_LOGO ||
++	    to_rockchip_obj(fb->obj[0])->buf_type == ROCKCHIP_GEM_BUF_TYPE_LOGO)
++		return;
++
++	/* HOLD finishes the in-flight frame. Do not reset the panel, power,
++	 * backlight or GRAM contents: the copied logo stays visible. */
++	spin_lock_irqsave(&vop->irq_lock, flags);
++	VOP_CTRL_SET(vop, mcu_hold_mode, 1);
++	vop_cfg_done(vop);
++	spin_unlock_irqrestore(&vop->irq_lock, flags);
++	msleep(25);
++
++	/* ST7796S CASET/PASET + RAMWR resets x, y AND the RGB byte phase. */
++	vop_crtc_send_mcu_cmd(crtc, MCU_SETBYPASS, 1);
++	for (axis = 0; axis < 2; axis++) {
++		vop_crtc_send_mcu_cmd(crtc, MCU_WRCMD, 0x2a + axis);
++		for (i = 0; i < ARRAY_SIZE(window); i++)
++			vop_crtc_send_mcu_cmd(crtc, MCU_WRDATA, window[i]);
++	}
++	vop_crtc_send_mcu_cmd(crtc, MCU_WRCMD, 0x2c);
++	vop_crtc_send_mcu_cmd(crtc, MCU_SETBYPASS, 0);
++	/* Leave HOLD asserted until atomic_flush latches fb0 and releases it. */
++	dev_info(vop->dev, "MCU loader handoff: GRAM origin/byte phase reset\n");
++}
++
+ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
+ 				  struct drm_atomic_state *state)
+ {
+@@ -5024,6 +5063,7 @@
+ 	}
+ #endif
+ 
++	vop_mcu_resync_loader_gram(crtc, state);
+ 	vop_cfg_update(crtc, old_crtc_state);
+ 
+ 	if (!vop->is_iommu_enabled) {

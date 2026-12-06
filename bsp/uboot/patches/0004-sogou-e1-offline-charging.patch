@@ -250,7 +250,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  
 +	if (priv->sogou_e1) {
 +		leds_update(dev, -1);
-+		sogou_e1_charge_boot_complete();
++		sogou_e1_charge_trace(pmic, 0x32);
 +	}
 +
  	/*
@@ -309,16 +309,20 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  
  /*
   * Check sequence:
-@@ -598,7 +756,7 @@
+@@ -598,7 +756,10 @@
   */
- 	if (!fuel_gauge_bat_is_exist(fg)) {
+-	if (!fuel_gauge_bat_is_exist(fg)) {
++	if (!fuel_gauge_bat_is_exist(fg) &&
++	    !(priv->sogou_e1 && fuel_gauge_get_voltage(fg) > 2800)) {
  		printf("Exit charge: battery is not exist\n");
 -		return 0;
++		if (priv->sogou_e1)
++			sogou_e1_charge_trace(priv->pmic, 0x21);
 +		return priv->sogou_e1 ? -ENODEV : 0;
  	}
  
  	/* Extrem low power charge */
-@@ -609,18 +767,18 @@
+@@ -609,18 +770,22 @@
  	}
  
  	/* If there is preboot command, exit */
@@ -337,16 +341,21 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
 +	    (priv->sogou_e1 || boot_mode != BOOT_MODE_UNDEFINE)) {
  		printf("Exit charge: due to boot mode\n");
 -		return 0;
++		if (priv->sogou_e1) {
++			sogou_e1_charge_trace(priv->pmic, 0x22);
++			return -EPERM; /* A charging-session error must never boot Linux. */
++		}
 +		goto out;
  	}
  #endif
  	/* No charger online + low power? shutdown */
-@@ -650,7 +808,12 @@
+@@ -650,7 +815,13 @@
  	/* No charger online, exit */
  	if (charging <= 0) {
  		printf("Exit charge: due to charger offline\n");
 -		return 0;
 +		if (priv->sogou_e1) {
++			sogou_e1_charge_trace(priv->pmic, 0x23);
 +			if (!charging)
 +				sys_shutdown(dev);
 +			return charging < 0 ? charging : -ENODEV;
@@ -355,11 +364,15 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  	}
  
  	/* Enter android charge, set property for kernel */
-@@ -662,20 +825,30 @@
+@@ -662,20 +833,36 @@
  	/* Not enable U-Boot charge, exit */
  	if (!pdata->uboot_charge) {
  		printf("Exit charge: due to not enable uboot charge\n");
 -		return 0;
++		if (priv->sogou_e1) {
++			sogou_e1_charge_trace(priv->pmic, 0x24);
++			return -EPERM;
++		}
 +		goto out;
  	}
  
@@ -372,6 +385,8 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  	}
  
 +	charge_entered = true;
++	if (priv->sogou_e1)
++		sogou_e1_charge_trace(priv->pmic, 0x30);
 +
  	/* If low power, turn off screen */
  	if (voltage <= pdata->screen_on_voltage + 50) {
@@ -387,7 +402,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  	}
  
  	/* Auto wakeup */
-@@ -735,6 +908,7 @@
+@@ -735,6 +922,7 @@
  
  			local_irq_disable();
  #endif
@@ -395,7 +410,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  			sys_shutdown(dev);
  			continue;
  		}
-@@ -745,23 +919,27 @@
+@@ -745,23 +933,27 @@
  		soc = fuel_gauge_update_get_soc(fg);
  		if (soc < 0 || soc > 100) {
  			printf("get soc failed: %d\n", soc);
@@ -423,7 +438,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  
  		if (pdata->auto_exit_charge) {
  			/* Is able to boot now ? */
-@@ -794,9 +972,6 @@
+@@ -794,9 +986,6 @@
  			       current, charging, screen_on);
  		}
  
@@ -433,7 +448,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  		/*
  		 * If ever lowpower screen off, force screen_on=false, which
  		 * means key event can't modify screen_on, only voltage higher
-@@ -824,18 +999,9 @@
+@@ -824,18 +1013,9 @@
  		 * that calculate by current soc.
  		 */
  		if (show_idx == IMAGE_RECALC_IDX) {
@@ -455,7 +470,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  
  			debug("%s: show_idx=%d, screen_on=%d\n",
  			      __func__, show_idx, screen_on);
-@@ -879,7 +1045,7 @@
+@@ -879,7 +1059,7 @@
  		 * If battery capacity is charged to 100%, exit charging
  		 * animation and boot android system.
  		 */
@@ -464,7 +479,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  			int ret;
  			int logo_type = EBOOK_LOGO_CHARGING_5;
  
-@@ -933,7 +1099,25 @@
+@@ -933,7 +1113,25 @@
  		 * Short key event: turn on/off screen;
  		 * Long key event: show logo and boot system or still charging.
  		 */
@@ -491,12 +506,13 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  		if (key_state == KEY_PRESS_DOWN) {
  			/* Clear current image index, recalc image index */
  			old_show_idx = IMAGE_RECALC_IDX;
-@@ -996,8 +1180,13 @@
+@@ -996,8 +1194,14 @@
  			}
  
  			/* Success exit charging */
 +			if (priv->sogou_e1) {
 +				/* setup_boot_mode() runs after charge_display(). */
++				sogou_e1_charge_trace(priv->pmic, 0x31);
 +				sogou_e1_charge_boot_complete();
 +				env_set("reboot_mode", "normal");
 +				env_set("preboot", NULL);
@@ -506,7 +522,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  			break;
  		} else {
  			/* Do nothing */
-@@ -1006,9 +1195,7 @@
+@@ -1006,9 +1210,7 @@
  		debug("step5 (%d)... \n", screen_on);
  
  		/* Step5: Exit by ctrl+c */
@@ -517,7 +533,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  			printf("Exit charge, due to ctrl+c\n");
  			break;
  		}
-@@ -1026,6 +1213,16 @@
+@@ -1026,6 +1228,16 @@
  	printf("charging time total: %lu.%lus, soc=%d%%, vol=%dmv\n",
  	       sec, ms, soc, voltage);
  
@@ -534,7 +550,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  	return 0;
  }
  
-@@ -1070,6 +1267,8 @@
+@@ -1070,6 +1282,8 @@
  	__maybe_unused struct udevice *rk_pm_cfg;
  	int ret, soc;
  
@@ -543,7 +559,7 @@ diff --git a/drivers/power/charge_animation.c b/drivers/power/charge_animation.c
  #ifdef CONFIG_ROCKCHIP_PM_CONFIG
  	ret = uclass_get_device_by_driver(UCLASS_MISC,
  					  DM_GET_DRIVER(rockchip_pm_config),
-@@ -1123,6 +1322,7 @@
+@@ -1123,6 +1337,7 @@
  		debug("get soc failed: %d\n", soc);
  		return -EINVAL;
  	}
@@ -600,11 +616,25 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
  
  DECLARE_GLOBAL_DATA_PTR;
  
-@@ -56,6 +62,65 @@
+@@ -54,6 +60,98 @@
+ 	free(bmsg);
+ out:
  	return recovery;
- }
- 
++}
++
 +static bool sogou_charge_boot_requested;
++static int sogou_charger_wake = -1;
++/* RK816 DATA18, free of fuel-gauge state, survives DEV_OFF and SoC POR. */
++#define SOGOU_RK816_POWEROFF_REG 0xf2
++#define SOGOU_RK816_POWEROFF_MAGIC 0x5a
++
++void sogou_e1_charge_trace(struct udevice *pmic, unsigned int stage)
++{
++	/* DATA16/17 are CALC_REST: use DATA18 only after consuming 0x5a.
++	 * Stages never equal the poweroff magic and Linux shutdown replaces them. */
++	if (pmic && device_is_compatible(pmic, "rockchip,rk816"))
++		pmic_reg_write(pmic, SOGOU_RK816_POWEROFF_REG, stage);
++}
 +
 +void sogou_e1_charge_boot_complete(void)
 +{
@@ -614,63 +644,92 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
 +	writel(BOOT_NORMAL, CONFIG_ROCKCHIP_BOOT_MODE_REG);
 +}
 +
-+static bool sogou_charger_power_on(void)
++static noinline bool sogou_charger_power_on(void)
 +{
 +#ifdef CONFIG_ROCKCHIP_RK3308
 +	struct rk3308_cru *cru = (void *)0xff500000;
 +	struct udevice *pmic;
 +	u32 reset_status;
 +	u32 reg_mode;
-+	int on, vb;
++	int on, vb, sup, scratch, ret;
 +
-+	if (!of_machine_is_compatible("sogou,e1-rk3308b") ||
-+	    sogou_charge_boot_requested)
++	/* Resource-DTB selection runs before init_kernel_dtb(): the internal
++	 * EVB FDT has no RK816. Retry, never cache a missing-device result. */
++	if (sogou_charge_boot_requested)
 +		return false;
++	if (sogou_charger_wake >= 0)
++		return sogou_charger_wake;
 +
 +	/*
-+	 * ON_SOURCE survives a SoC-only reset. Bits 0/1 of GLB_RST_ST
-+	 * report software global resets; bits 2..5 report WDT/TSADC.
-+	 * A Linux reboot must not reuse the previous PLUG_IN power-on.
++	 * GRF resets on DEV_OFF; POR makes !reset_status an invalid cold test.
++	 * Linux's normal reboot tag survives a SoC-only reset and vetoes stale
++	 * ON_SOURCE plug-in bits. The PMIC marker is authoritative for poweroff.
 +	 */
 +	reset_status = readl(&cru->glb_rst_st) & GENMASK(5, 0);
 +	reg_mode = readl(CONFIG_ROCKCHIP_BOOT_MODE_REG);
-+	if (uclass_get_device(UCLASS_PMIC, 0, &pmic) ||
-+	    !device_is_compatible(pmic, "rockchip,rk816"))
++	for (ret = uclass_first_device_check(UCLASS_PMIC, &pmic);
++	     pmic; ret = uclass_next_device_check(&pmic)) {
++		if (!ret && device_is_compatible(pmic, "rockchip,rk816"))
++			break;
++	}
++	if (!pmic)
++		return false;
++	scratch = pmic_reg_read(pmic, SOGOU_RK816_POWEROFF_REG);
++	if (scratch < 0)
++		return false;
++	/* Consume immediately, even on a no-cable/key boot. Cache the decision
++	 * because rockchip_get_boot_mode() is called more than once per boot. */
++	ret = pmic_reg_write(pmic, SOGOU_RK816_POWEROFF_REG, 0);
++	if (ret)
 +		return false;
 +	on = pmic_reg_read(pmic, RK8XX_ON_SOURCE);
 +	vb = pmic_reg_read(pmic, REG_VB_MON);
-+	printf("Sogou power-on: on=%#x vb=%#x reset=%#x\n",
-+	       on, vb, reset_status);
++	sup = pmic_reg_read(pmic, 0xa0); /* RK816 SUP_STS: USB_EXIST/EFF */
++	printf("Sogou power-on: on=%#x vb=%#x sup=%#x reset=%#x scratch=%#x mode=%#x\n",
++	       on, vb, sup, reset_status, scratch, reg_mode);
 +
-+	if (vb < 0)
++	if (on < 0 || (vb < 0 && sup < 0))
 +		return false;
-+	if (!(vb & BIT(6))) {
++	sogou_charger_wake = 0;
++	if (!((vb >= 0 && (vb & BIT(6))) ||
++	      (sup >= 0 && (sup & (BIT(1) | BIT(0)))))) {
 +		/* A button power-on without a cable consumes the shutdown tag. */
++		sogou_e1_charge_trace(pmic, 0x11);
 +		if (reg_mode == BOOT_CHARGING)
 +			writel(BOOT_NORMAL, CONFIG_ROCKCHIP_BOOT_MODE_REG);
 +		return false;
 +	}
 +
 +	/*
-+	 * Linux poweroff stamps BOOT_CHARGING. A zero tag covers battery
-+	 * removal; a normal tag with no SoC reset covers a PMIC cold start.
-+	 * ON_SOURCE is diagnostic only: stale key/reset bits must not veto
-+	 * a real cold charger start, nor permit a normal Linux warm reboot.
++	 * Clean poweroff + cable always charges. Otherwise only a true plug-in
++	 * cold wake (ON_SOURCE bit 7, without long-key bit 6) charges.
++	 * Normal Linux reboot clears DATA18 and retains BOOT_NORMAL in GRF.
 +	 */
-+	return reg_mode == BOOT_CHARGING || reg_mode == BOOT_COLD ||
-+	       (reg_mode == BOOT_NORMAL && !reset_status);
++	sogou_charger_wake = scratch == SOGOU_RK816_POWEROFF_MAGIC ||
++		((on & BIT(7)) && !(on & BIT(6)) && !reset_status &&
++		 reg_mode != BOOT_NORMAL);
++	sogou_e1_charge_trace(pmic, sogou_charger_wake ? 0x12 : 0x13);
++	return sogou_charger_wake;
 +#endif
 +	return false;
-+}
-+
+ }
+ 
  int get_bcb_recovery_msg(void)
- {
- 	int bcb_recovery_msg = BCB_MSG_RECOVERY_NONE;
-@@ -114,6 +179,11 @@
+@@ -91,6 +189,9 @@
+ 	int clear_boot_reg = 0;
+ 	int recovery_msg = 0;
++	/* Consume DATA18 even when an env/BCB priority branch returns early. */
++	bool charge_wake = sogou_charger_power_on();
++
+ #ifdef CONFIG_ANDROID_BOOT_IMAGE
+ 	u32 offset = android_bcb_msg_sector_offset();
+ #else
+ 	u32 offset = BCB_MESSAGE_BLK_OFFSET;
+@@ -114,6 +215,11 @@
  			printf("boot mode: fastboot\n");
  			return BOOT_MODE_BOOTLOADER;
  		} else if (!strcmp(env_reboot_mode, "normal")) {
-+			if (sogou_charger_power_on()) {
++			if (charge_wake) {
 +				writel(BOOT_CHARGING, CONFIG_ROCKCHIP_BOOT_MODE_REG);
 +				printf("boot mode: charging (shutdown/cold cable)\n");
 +				return BOOT_MODE_CHARGING;
@@ -678,14 +737,35 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
  			printf("boot mode: normal(env)\n");
  			return BOOT_MODE_NORMAL;
  		}
-@@ -175,8 +245,14 @@
+@@ -142,6 +248,20 @@
+ 		bcb_offset = offset;
+ 	}
+ 
++	/* The early resource lookup cached normal/undefined using the EVB
++	 * FDT. After init_kernel_dtb(), DATA18 must override that low-priority
++	 * result, while explicit download/recovery modes keep their priority. */
++	if (sogou_charge_boot_requested &&
++	    boot_mode[PL] == BOOT_MODE_CHARGING) {
++		boot_mode[PL] = BOOT_MODE_NORMAL;
++	} else if (charge_wake &&
++		   (boot_mode[PL] == BOOT_MODE_NORMAL ||
++		    boot_mode[PL] == BOOT_MODE_UNDEFINE)) {
++		boot_mode[PL] = BOOT_MODE_CHARGING;
++		writel(BOOT_CHARGING, CONFIG_ROCKCHIP_BOOT_MODE_REG);
++		printf("boot mode: charging (late RK816 DATA18)\n");
++	}
++
+ 	/* directly return if there is already valid mode */
+ 	if (boot_mode[PH] != -EINVAL)
+ 		return boot_mode[PH];
+@@ -175,8 +295,14 @@
  	} else {
  		switch (reg_boot_mode) {
  		case BOOT_NORMAL:
 -			printf("boot mode: normal\n");
 -			boot_mode[PL] = BOOT_MODE_NORMAL;
 +			/* BOOT_NORMAL is also the stale, battery-backed clear value. */
-+			if (sogou_charger_power_on()) {
++			if (charge_wake) {
 +				printf("boot mode: charging (USB power-on)\n");
 +				boot_mode[PL] = BOOT_MODE_CHARGING;
 +			} else {
@@ -695,14 +775,13 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
  			clear_boot_reg = 1;
  			break;
  		case BOOT_RECOVERY:
-@@ -190,8 +266,14 @@
+@@ -190,8 +316,13 @@
  			clear_boot_reg = 1;
  			break;
  		case BOOT_CHARGING:
 -			printf("boot mode: charging\n");
 -			boot_mode[PL] = BOOT_MODE_CHARGING;
-+			if (of_machine_is_compatible("sogou,e1-rk3308b") &&
-+			    !sogou_charger_power_on()) {
++			if (sogou_charger_wake >= 0 && !charge_wake) {
 +				printf("boot mode: normal (charger tag without cable)\n");
 +				boot_mode[PL] = BOOT_MODE_NORMAL;
 +			} else {
@@ -712,13 +791,13 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
  			clear_boot_reg = 1;
  			break;
  		case BOOT_PANIC:
-@@ -207,8 +289,13 @@
+@@ -207,8 +338,13 @@
  			boot_mode[PL] = BOOT_MODE_QUIESCENT;
  			break;
  		default:
 -			printf("boot mode: None\n");
 -			boot_mode[PL] = BOOT_MODE_UNDEFINE;
-+			if (sogou_charger_power_on()) {
++			if (charge_wake) {
 +				printf("boot mode: charging (USB power-on)\n");
 +				boot_mode[PL] = BOOT_MODE_CHARGING;
 +			} else {
@@ -728,11 +807,11 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
  		}
  	}
  
-@@ -216,6 +303,12 @@
+@@ -216,6 +352,12 @@
  	 * We don't clear boot mode reg when its value stands for the reboot
  	 * reason or others(in the future), the kernel will need and clear it.
  	 */
-+	if (of_machine_is_compatible("sogou,e1-rk3308b") &&
++	if (sogou_charger_wake >= 0 &&
 +	    boot_mode[PL] == BOOT_MODE_CHARGING) {
 +		/* Retain the tag across resets until Power-long or unplug. */
 +		writel(BOOT_CHARGING, (void *)CONFIG_ROCKCHIP_BOOT_MODE_REG);
@@ -744,7 +823,43 @@ diff --git a/arch/arm/mach-rockchip/boot_mode.c b/arch/arm/mach-rockchip/boot_mo
 diff --git a/drivers/power/fuel_gauge/fg_rk816.c b/drivers/power/fuel_gauge/fg_rk816.c
 --- a/drivers/power/fuel_gauge/fg_rk816.c
 +++ b/drivers/power/fuel_gauge/fg_rk816.c
-@@ -1456,6 +1456,16 @@
+@@ -1050,9 +1050,21 @@
+ {
+ 	int charger_type = NO_CHARGER;
+ 
+ 	/* check by ic hardware: this check make check work safer */
+-	if ((rk816_bat_read(di, VB_MON_REG) & PLUG_IN_STS) == 0)
+-		return NO_CHARGER;
++	if (of_machine_is_compatible("sogou,e1-rk3308b")) {
++		int vb = pmic_reg_read(di->dev->parent, VB_MON_REG);
++		int sup = pmic_reg_read(di->dev->parent, SUP_STS_REG);
++
++		if (!((vb >= 0 && (vb & PLUG_IN_STS)) ||
++		      (sup >= 0 && (sup & (USB_EXIST | USB_EFF)))))
++			return NO_CHARGER;
++		/* Presence is independent of CHRG_EN and PHY classification.
++		 * DP/DM may be unavailable in U-Boot; use safe USB input current. */
++		charger_type = rk816_bat_get_usb_state(di);
++		return charger_type == NO_CHARGER ? USB_CHARGER : charger_type;
++	} else if ((rk816_bat_read(di, VB_MON_REG) & PLUG_IN_STS) == 0) {
++		return NO_CHARGER;
++	}
+ 
+ 	/* virtual or bat not exist */
+ 	if (di->virtual_power)
+@@ -1122,6 +1134,11 @@
+ 	rk816_bat_enable_gauge(di);
+ 	rk816_bat_set_vol_instant_mode(di);
+ 	rk816_bat_init_voltage_kb(di);
++	/* E1 can report SUP_STS=0x76 (BAT_EXS clear) with a real cell.
++	 * Decide after ADC calibration, never from virtual 4200 mV. */
++	if (of_machine_is_compatible("sogou,e1-rk3308b") &&
++	    di->voltage_k && rk816_bat_get_avg_voltage(di) > 2800)
++		di->virtual_power = 0;
+ 	rk816_bat_init_poffset(di);
+ 	rk816_bat_select_sample_res(di);
+ 	rk816_bat_clr_initialized_state(di);
+@@ -1456,6 +1473,18 @@
  {
  	struct battery_priv *di = dev_get_priv(dev);
  
@@ -754,8 +869,10 @@ diff --git a/drivers/power/fuel_gauge/fg_rk816.c b/drivers/power/fuel_gauge/fg_r
 +	 */
 +	if (of_machine_is_compatible("sogou,e1-rk3308b")) {
 +		int vb = pmic_reg_read(di->dev->parent, VB_MON_REG);
++		int sup = pmic_reg_read(di->dev->parent, SUP_STS_REG);
 +
-+		return vb < 0 ? vb : !!(vb & PLUG_IN_STS);
++		return (vb >= 0 && (vb & PLUG_IN_STS)) ||
++		       (sup >= 0 && (sup & (USB_EXIST | USB_EFF)));
 +	}
 +
  	return rk816_bat_get_charger_type(di);
@@ -777,7 +894,7 @@ diff --git a/drivers/power/charge-display-uclass.c b/drivers/power/charge-displa
  
  int charge_display_show(struct udevice *dev)
  {
-@@ -23,14 +27,33 @@
+@@ -23,14 +27,35 @@
  {
  	struct udevice *dev;
  	int ret;
@@ -801,13 +918,15 @@ diff --git a/drivers/power/charge-display-uclass.c b/drivers/power/charge-displa
 +			return 0; /* Only the physical long Power press can do this. */
 +		{
 +			struct udevice *pmic;
-+			int vb;
++			int vb, sup;
 +
 +			/* Also handle cable removal while a display/FG probe retries. */
 +			if (!uclass_get_device(UCLASS_PMIC, 0, &pmic)) {
 +				vb = pmic_reg_read(pmic, REG_VB_MON);
-+				if (vb >= 0 && !(vb & BIT(6))) {
-+					sogou_e1_charge_boot_complete();
++				sup = pmic_reg_read(pmic, 0xa0);
++				if (vb >= 0 && sup >= 0 &&
++				    !(vb & BIT(6)) && !(sup & (BIT(1) | BIT(0)))) {
++					sogou_e1_charge_trace(pmic, 0x32);
 +					pmic_shutdown(pmic);
 +				}
 +			}
@@ -821,11 +940,13 @@ diff --git a/drivers/power/charge-display-uclass.c b/drivers/power/charge-displa
 diff --git a/arch/arm/include/asm/arch-rockchip/boot_mode.h b/arch/arm/include/asm/arch-rockchip/boot_mode.h
 --- a/arch/arm/include/asm/arch-rockchip/boot_mode.h
 +++ b/arch/arm/include/asm/arch-rockchip/boot_mode.h
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,9 @@
  
  #ifndef __ASSEMBLY__
  int setup_boot_mode(void);
 +void sogou_e1_charge_boot_complete(void);
++struct udevice;
++void sogou_e1_charge_trace(struct udevice *pmic, unsigned int stage);
  #endif
  
  enum {

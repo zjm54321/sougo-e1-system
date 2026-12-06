@@ -59,6 +59,19 @@ def pack_resource(entries: dict[str, bytes]) -> bytes:
     return header + table + payload
 
 
+def uboot_bmp(content: bytes) -> bytes:
+    """Validate lossless standard RGB BMPs without changing any channel bytes."""
+    require(len(content) >= 54 and content[:2] == b"BM", "invalid source BMP")
+    width, height, planes, depth, compression = struct.unpack_from("<iiHHI", content, 18)
+    require((width, abs(height), planes, depth, compression) == (320, 320, 1, 24, 0),
+            "U-Boot source must be an uncompressed 320x320 24-bit BMP")
+    offset = struct.unpack_from("<I", content, 10)[0]
+    stride = (width * 3 + 3) & ~3
+    require(offset >= 54 and len(content) >= offset + stride * abs(height), "truncated BMP pixels")
+    # BMP's on-disk BGR encoding is standard; MADCTL 0x48 owns panel ordering.
+    return content
+
+
 def main() -> None:
     """Use the working boot header and custom logos, with stock logo fallback."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -106,7 +119,7 @@ def main() -> None:
         else:
             require(name in optional_bmps, f"missing stock {name}")
             continue
-        entries[name] = content
+        entries[name] = uboot_bmp(content)
     resource = pack_resource(entries)
     (args.output.parent / "resource.img").write_bytes(resource)
 

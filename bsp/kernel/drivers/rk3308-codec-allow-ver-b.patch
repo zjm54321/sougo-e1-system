@@ -21,10 +21,11 @@
  };
  
  static struct clk_bulk_data rk3308_codec_clocks[] = {
-@@ -78,6 +85,175 @@
+@@ -77,6 +84,180 @@
+ 			    rk3308_codec_hpf_cutoff_text);
  static SOC_ENUM_SINGLE_DECL(rk3308_codec_hpf_cutoff_enum78, RK3308_ADC_DIG_CON04(3), 0,
  			    rk3308_codec_hpf_cutoff_text);
- 
++
 +static void rk3308_codec_output_mute(struct rk3308_codec_priv *rk3308)
 +{
 +	/* Rev B keeps the output DC path connected; stream mute is digital. */
@@ -51,6 +52,11 @@
 +	if (rk3308->codec_ver > ACODEC_VERSION_B)
 +		return;
 +
++	/* TRM 8.4.2: reset MODULATOR_GAIN=2 (+2.8 dB), CIC=2 (loud).
++	 * Vendor mute ramps only CIC 2..7; never treat the whole 0x310 as 7/2. */
++	regmap_update_bits(rk3308->regmap, RK3308_DAC_DIG_CON04,
++			   RK3308_DAC_MODULATOR_GAIN_MSK,
++			   2 << RK3308_DAC_MODULATOR_GAIN_SFT);
 +	regmap_read(rk3308->regmap, RK3308_DAC_DIG_CON04, &value);
 +	gain = value & RK3308_DAC_CIC_IF_GAIN_MSK;
 +	while (gain != target) {
@@ -193,11 +199,10 @@
 +			  RK3308_DAC_CURRENT_EN);
 +	rk3308->vcm_precharged = false;
 +}
-+
+ 
  static const struct snd_kcontrol_new rk3308_codec_controls[] = {
  	/* Despite the register names, these set the gain when AGC is OFF */
- 	SOC_SINGLE_RANGE_TLV("MIC1 Capture Volume",
-@@ -154,20 +330,22 @@
+@@ -154,20 +335,22 @@
  		       RK3308_DAC_R_LINEOUT_GAIN_SFT,
  		       RK3308_DAC_x_LINEOUT_GAIN_MAX,
  		       0, rk3308_codec_dac_lineout_gain_tlv),
@@ -224,7 +229,7 @@
  	SOC_DOUBLE_RANGE_TLV("DAC HPMIX Playback Volume",
  			     RK3308_DAC_ANA_CON12,
  			     RK3308_DAC_L_HPMIX_GAIN_SFT,
-@@ -175,20 +353,183 @@
+@@ -175,20 +358,195 @@
  			     1, 2, 0, rk3308_codec_dac_hpmix_gain_tlv),
  };
  
@@ -241,11 +246,13 @@
 -		RK3308_DAC_HPOUT_POP_SOUND_x_WORK :
 -		RK3308_DAC_HPOUT_POP_SOUND_x_INIT;
 -	unsigned int mask = RK3308_DAC_HPOUT_POP_SOUND_x_MSK;
-+	unsigned int aif1, aif2, gain_l, gain_r;
-+	int gain;
- 
+-
 -	regmap_update_bits(rk3308->regmap, RK3308_DAC_ANA_CON01,
 -			   mask << w->shift, val << w->shift);
+-
++	unsigned int aif1, aif2, aif3, aif4, gain_l, gain_r;
++	int gain;
++
 +	mutex_lock(&rk3308->dac_lock);
 +	if (rk3308->codec_ver == ACODEC_VERSION_B &&
 +	    (event == SND_SOC_DAPM_POST_PMD ||
@@ -265,15 +272,20 @@
 +	gain_r &= RK3308_DAC_x_HPOUT_GAIN_MSK;
 +
 +	if (event == SND_SOC_DAPM_PRE_PMU) {
-+		/* Reset DAC digital path cleanly and restore I2S format */
++		/* DAC_DIG_WORK resets the data path, not system registers.
++		 * Preserve all four digital controls across the cold reset. */
 +		regmap_read(rk3308->regmap, RK3308_DAC_DIG_CON01, &aif1);
 +		regmap_read(rk3308->regmap, RK3308_DAC_DIG_CON02, &aif2);
++		regmap_read(rk3308->regmap, RK3308_DAC_DIG_CON03, &aif3);
++		regmap_read(rk3308->regmap, RK3308_DAC_DIG_CON04, &aif4);
 +		regmap_clear_bits(rk3308->regmap, RK3308_GLB_CON, RK3308_DAC_MCLK_GATING);
 +		regmap_clear_bits(rk3308->regmap, RK3308_GLB_CON, RK3308_DAC_DIG_WORK);
 +		usleep_range(10000, 11000);
 +		regmap_set_bits(rk3308->regmap, RK3308_GLB_CON, RK3308_DAC_DIG_WORK);
 +		regmap_write(rk3308->regmap, RK3308_DAC_DIG_CON01, aif1);
 +		regmap_write(rk3308->regmap, RK3308_DAC_DIG_CON02, aif2 | RK3308_DAC_I2S_WORK);
++		regmap_write(rk3308->regmap, RK3308_DAC_DIG_CON03, aif3);
++		regmap_write(rk3308->regmap, RK3308_DAC_DIG_CON04, aif4);
 +		rk3308_codec_cic_mute(rk3308, true);
 +
 +		/* Ramp HPOUT gain from 0 to avoid pop */
@@ -306,7 +318,7 @@
 +					   RK3308_DAC_R_SEL_DC_FROM_INTERNAL);
 +			usleep_range(20, 40);
 +		}
- 
++
 +		/* Step 5: enable HPMIX */
 +		regmap_set_bits(rk3308->regmap, RK3308_DAC_ANA_CON13,
 +				RK3308_DAC_L_HPMIX_EN | RK3308_DAC_R_HPMIX_EN);
@@ -377,6 +389,9 @@
 +		rk3308->dac_ready = true;
 +		/* Connect the settled output DC bias while the external PA is off. */
 +		rk3308_codec_output_mute(rk3308);
++		/* DAPM's Speaker POST_PMU may now enable the PA. Give the output
++		 * coupling network time to settle at AVDD/2 while CIC remains muted. */
++		msleep(20);
 +	} else if (event == SND_SOC_DAPM_POST_PMD) {
 +		for (gain = (int)max(gain_l, gain_r); gain >= 0; gain--) {
 +			regmap_update_bits(rk3308->regmap, RK3308_DAC_ANA_CON05,
@@ -407,17 +422,21 @@
 +
 +	mutex_lock(&rk3308->dac_lock);
 +	rk3308->playback_muted = !!mute;
-+	if (!mute) {
-+		/* The PA has been enabled by Speaker POST_PMU; settle it muted. */
++	if (mute) {
++		/* Fade before any DAPM teardown; Rev B keeps its DC path biased. */
++		rk3308_codec_cic_mute(rk3308, true);
++		rk3308_codec_output_mute(rk3308);
++	} else {
++		/* PA POST_PMU follows analog/CIC-mute settling; settle PA muted. */
 +		msleep(20);
++		rk3308_codec_output_mute(rk3308);
++		rk3308_codec_cic_mute(rk3308, false);
 +	}
-+	rk3308_codec_output_mute(rk3308);
-+	rk3308_codec_cic_mute(rk3308, !!mute);
 +	mutex_unlock(&rk3308->dac_lock);
  	return 0;
  }
  
-@@ -294,43 +635,11 @@
+@@ -294,43 +652,12 @@
  	SND_SOC_DAPM_SUPPLY("MICBIAS1", RK3308_ADC_ANA_CON07(1), 3, 0, NULL, 0),
  	SND_SOC_DAPM_SUPPLY("MICBIAS2", RK3308_ADC_ANA_CON07(2), 3, 0, NULL, 0),
  
@@ -453,9 +472,10 @@
 -	SND_SOC_DAPM_OUT_DRV("R_HPOUT_EN", RK3308_DAC_ANA_CON03, 5, 0, NULL, 0),
 -	SND_SOC_DAPM_OUT_DRV("L_HPOUT_WORK", RK3308_DAC_ANA_CON03, 2, 0, NULL, 0),
 -	SND_SOC_DAPM_OUT_DRV("R_HPOUT_WORK", RK3308_DAC_ANA_CON03, 6, 0, NULL, 0),
-+	SND_SOC_DAPM_DAC_E("DAC_ANALOG", NULL, SND_SOC_NOPM, 0, 0,
++	SND_SOC_DAPM_SUPPLY("DAC_ANALOG", SND_SOC_NOPM, 0, 0,
 +			   rk3308_codec_dac_event,
 +			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_DAC("DAC", "Playback", SND_SOC_NOPM, 0, 0),
  	SND_SOC_DAPM_OUTPUT("HPOUT_L"),
  	SND_SOC_DAPM_OUTPUT("HPOUT_R"),
 -
@@ -464,7 +484,7 @@
  	SND_SOC_DAPM_OUTPUT("LINEOUT_L"),
  	SND_SOC_DAPM_OUTPUT("LINEOUT_R"),
  };
-@@ -441,42 +750,11 @@
+@@ -441,42 +768,11 @@
  	{ "HiFi Capture", NULL, "ALC7_WORK" },
  	{ "HiFi Capture", NULL, "ALC8_WORK" },
  
@@ -504,15 +524,30 @@
 -	{ "R_LINEOUT_EN", NULL, "DAC_R_HPMIX_SEL" },
 -	{ "LINEOUT_L", NULL, "L_LINEOUT_EN" },
 -	{ "LINEOUT_R", NULL, "R_LINEOUT_EN" },
-+	{ "DAC_ANALOG", NULL, "HiFi Playback" },
-+	{ "HPOUT_L", NULL, "DAC_ANALOG" },
-+	{ "HPOUT_R", NULL, "DAC_ANALOG" },
-+	{ "LINEOUT_L", NULL, "DAC_ANALOG" },
-+	{ "LINEOUT_R", NULL, "DAC_ANALOG" },
++	{ "DAC", NULL, "DAC_ANALOG" },
++	{ "HPOUT_L", NULL, "DAC" },
++	{ "HPOUT_R", NULL, "DAC" },
++	{ "LINEOUT_L", NULL, "DAC" },
++	{ "LINEOUT_R", NULL, "DAC" },
  };
  
  static int rk3308_codec_set_dai_fmt(struct snd_soc_dai *codec_dai,
-@@ -682,6 +960,7 @@
+@@ -604,6 +900,14 @@
+ 	regmap_update_bits(rk3308->regmap, RK3308_DAC_DIG_CON01,
+ 			   RK3308_DAC_I2S_VALID_LEN_MSK, dac_aif1);
+ 	regmap_set_bits(rk3308->regmap, RK3308_DAC_DIG_CON02, RK3308_DAC_I2S_WORK);
++	/* Normal stereo I2S, never BIST or register-fed DAC samples. */
++	regmap_update_bits(rk3308->regmap, RK3308_DAC_DIG_CON03,
++			   RK3308_DAC_L_CH_BIST_MSK | RK3308_DAC_R_CH_BIST_MSK,
++			   RK3308_DAC_L_CH_BIST_LEFT | RK3308_DAC_R_CH_BIST_RIGHT);
++	regmap_clear_bits(rk3308->regmap, RK3308_DAC_DIG_CON05,
++			  RK3308_DAC_L_REG_CTL_INDATA | RK3308_DAC_R_REG_CTL_INDATA);
++	regmap_clear_bits(rk3308->regmap, RK3308_GLB_CON, RK3308_DAC_MCLK_GATING);
++
+ 
+ 	return 0;
+ }
+@@ -682,6 +986,7 @@
  static const struct snd_soc_dai_ops rk3308_codec_dai_ops = {
  	.hw_params = rk3308_codec_hw_params,
  	.set_fmt = rk3308_codec_set_dai_fmt,
@@ -520,7 +555,15 @@
  };
  
  static struct snd_soc_dai_driver rk3308_codec_dai_driver = {
-@@ -746,12 +1025,25 @@
+@@ -689,6 +994,6 @@
+ 	.name = "rk3308-hifi",
+ 	.playback = {
+-		.stream_name = "HiFi Playback",
++		.stream_name = "Playback",
+ 		.channels_min = 2,
+ 		.channels_max = 2,
+ 		.rates = SNDRV_PCM_RATE_8000_192000,
+@@ -746,12 +1051,25 @@
  		}
  	}
  
@@ -549,7 +592,7 @@
  
  	/* recover DAC digital gain to 0 dB (reset value is 0xff, undocumented) */
  	if (rk3308->codec_ver == ACODEC_VERSION_C)
-@@ -797,8 +1089,10 @@
+@@ -797,8 +1115,10 @@
  			break;
  
  		/* Sequence from TRM Section 8.6.3 "Power Up" */
@@ -562,7 +605,7 @@
  		regmap_update_bits(rk3308->regmap, RK3308_ADC_ANA_CON10(0),
  				   RK3308_ADC_CURRENT_CHARGE_MSK, 1);
  		regmap_set_bits(rk3308->regmap, RK3308_ADC_ANA_CON10(0),
-@@ -806,6 +1100,11 @@
+@@ -806,6 +1126,11 @@
  		regmap_update_bits(rk3308->regmap, RK3308_ADC_ANA_CON10(0),
  				   RK3308_ADC_CURRENT_CHARGE_MSK, 0x7f);
  		msleep(20);	/* estimated value */
@@ -574,7 +617,7 @@
  		break;
  	case SND_SOC_BIAS_OFF:
  		/* Sequence from TRM Section 8.6.4 "Power Down" */
-@@ -813,16 +1112,32 @@
+@@ -813,16 +1138,32 @@
  				   RK3308_ADC_CURRENT_CHARGE_MSK, 1);
  		regmap_clear_bits(rk3308->regmap, RK3308_ADC_ANA_CON10(0),
  				  RK3308_ADC_REF_EN);
@@ -586,10 +629,10 @@
 +					  RK3308_DAC_L_DAC_EN | RK3308_DAC_R_DAC_EN);
  		msleep(20);	/* estimated value */
  		break;
- 	}
- 	return 0;
- }
- 
++	}
++	return 0;
++}
++
 +static int rk3308_codec_suspend(struct snd_soc_component *component)
 +{
 +	struct rk3308_codec_priv *rk3308 = snd_soc_component_get_drvdata(component);
@@ -599,17 +642,17 @@
 +		mutex_lock(&rk3308->dac_lock);
 +		rk3308_codec_dac_power_down(rk3308);
 +		mutex_unlock(&rk3308->dac_lock);
-+	}
-+	return 0;
-+}
-+
+ 	}
+ 	return 0;
+ }
+ 
  static const struct snd_soc_component_driver rk3308_codec_component_driver = {
  	.probe = rk3308_codec_probe,
 +	.suspend = rk3308_codec_suspend,
  	.set_bias_level = rk3308_codec_set_bias_level,
  	.controls = rk3308_codec_controls,
  	.num_controls = ARRAY_SIZE(rk3308_codec_controls),
-@@ -854,7 +1169,7 @@
+@@ -854,7 +1195,7 @@
  		break;
  	case 0x3308:
  		rk3308->codec_ver = ACODEC_VERSION_B;
@@ -618,7 +661,7 @@
  	case 0x3308c:
  		rk3308->codec_ver = ACODEC_VERSION_C;
  		break;
-@@ -908,6 +1223,7 @@
+@@ -908,6 +1249,7 @@
  	if (!rk3308)
  		return -ENOMEM;
  
@@ -626,10 +669,12 @@
  	rk3308->dev = dev;
  
  	rk3308->grf = syscon_regmap_lookup_by_phandle(np, "rockchip,grf");
-@@ -953,6 +1269,23 @@
- 	return 0;
- }
+@@ -951,6 +1293,23 @@
+ 		return dev_err_probe(dev, err, "Failed to register codec\n");
  
+ 	return 0;
++}
++
 +static void rk3308_codec_platform_shutdown(struct platform_device *pdev)
 +{
 +	struct rk3308_codec_priv *rk3308 = platform_get_drvdata(pdev);
@@ -645,12 +690,10 @@
 +	mutex_lock(&rk3308->dac_lock);
 +	rk3308_codec_dac_power_down(rk3308);
 +	mutex_unlock(&rk3308->dac_lock);
-+}
-+
+ }
+ 
  static const struct of_device_id __maybe_unused rk3308_codec_of_match[] = {
- 	{ .compatible = "rockchip,rk3308-codec", },
- 	{},
-@@ -965,6 +1298,7 @@
+@@ -965,6 +1324,7 @@
  		.of_match_table = rk3308_codec_of_match,
  	},
  	.probe = rk3308_codec_platform_probe,

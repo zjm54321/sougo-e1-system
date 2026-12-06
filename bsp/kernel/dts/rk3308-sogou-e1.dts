@@ -96,6 +96,8 @@
 	};
 	sdio_pwrseq: sdio-pwrseq {
 		compatible = "mmc-pwrseq-simple";
+		clocks = <&rk816 1>;
+		clock-names = "ext_clock";
 		pinctrl-names = "default";
 		pinctrl-0 = <&wifi_enable_h>;
 		reset-gpios = <&gpio0 RK_PA2 GPIO_ACTIVE_LOW>;
@@ -208,7 +210,6 @@
 		pinctrl-0 = <&pmic_int_l>;
 		rockchip,system-power-controller;
 		/* RK3308 GRF OS_REG0: U-Boot only honors this with PLUG_IN_STS. */
-		rockchip,poweroff-boot-mode = <&grf 0x500 0x5242c30b>;
 		wakeup-source;
 		gpio-controller;
 		#gpio-cells = <2>;
@@ -469,6 +470,11 @@
 };
 &uart4 {
 	status = "okay";
+	/* SCLK_UART4 is a gate, not a mux: pin both actual parent stages.
+	 * 24 MHz / 16 = base_baud 1500000, before 8250/serdev probe. */
+	assigned-clocks = <&cru SCLK_UART4_SRC>, <&cru SCLK_UART4_MUX>;
+	assigned-clock-parents = <&xin24m>, <&cru SCLK_UART4_SRC>;
+	assigned-clock-rates = <24000000>, <24000000>;
 	uart-has-rtscts;
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart4_xfer &uart4_cts &uart4_rts>;
