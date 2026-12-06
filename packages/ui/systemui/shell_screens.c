@@ -77,7 +77,7 @@ typedef struct {
     lv_obj_t *lbl_batt;
     lv_obj_t *lbl_bolt;
     lv_obj_t *active_dot;
-    lv_obj_t *lbl_wifi, *lbl_bt;
+    lv_obj_t *lbl_wifi, *lbl_bt, *lbl_status_bolt;
     m3_palette_id_t applied_palette;
 } wf_refs_t;
 
@@ -146,7 +146,7 @@ lv_obj_t *shell_build_watchface(lv_obj_t *parent, const shell_cb_t *cb)
     lv_obj_set_style_bg_color(accent_fill, th->primary, 0);
     lv_obj_set_style_bg_opa(accent_fill, LV_OPA_COVER, 0);
     lv_obj_t *status = m3_create_clean_obj(scr);
-    lv_obj_set_size(status, 48, 20);
+    lv_obj_set_size(status, 64, 20);
     lv_obj_set_pos(status, 250, 148);
     lv_obj_set_flex_flow(status, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(status, 8, 0);
@@ -158,6 +158,11 @@ lv_obj_t *shell_build_watchface(lv_obj_t *parent, const shell_cb_t *cb)
     lv_obj_set_style_text_font(r->lbl_bt, &font_icon_16, 0);
     lv_obj_set_style_text_color(r->lbl_wifi, th->on_surface_variant, 0);
     lv_obj_set_style_text_color(r->lbl_bt, th->on_surface_variant, 0);
+    r->lbl_status_bolt = lv_label_create(status);
+    lv_label_set_text(r->lbl_status_bolt, M3_ICON_BOLT);
+    lv_obj_set_style_text_font(r->lbl_status_bolt, &font_icon_16, 0);
+    lv_obj_set_style_text_color(r->lbl_status_bolt, lv_color_hex(0x81C995), 0);
+    lv_obj_add_flag(r->lbl_status_bolt, LV_OBJ_FLAG_HIDDEN);
 
     /* Bottom-Left: Circular 270° Battery Complication Ring (96x96) */
     lv_obj_t *batt_box = m3_create_clean_obj(scr);
@@ -194,6 +199,7 @@ lv_obj_t *shell_build_watchface(lv_obj_t *parent, const shell_cb_t *cb)
     lv_obj_set_style_text_font(r->lbl_bolt, &font_icon_20, 0);
     lv_obj_set_style_text_color(r->lbl_bolt, th->primary, 0);
     lv_obj_align(r->lbl_bolt, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_add_flag(r->lbl_bolt, LV_OBJ_FLAG_HIDDEN);
 
     /* Bottom-Right: Oversized Outfit Bold Minutes ("08") in Primary Accent */
     r->lbl_minutes = lv_label_create(scr);
@@ -215,15 +221,15 @@ void shell_update_watchface(lv_obj_t *screen, const hw_snapshot_t *snap, bool sm
     wf_refs_t *r = (wf_refs_t *)lv_obj_get_user_data(screen);
     if(!r) return;
 
+    const m3_theme_t *th = m3_theme_get();
+    bool plugged = snap->charging || snap->ac_online || snap->usb_online;
     m3_palette_id_t pal = m3_theme_get_palette();
     if(r->applied_palette != pal) {
-        const m3_theme_t *th = m3_theme_get();
         r->applied_palette = pal;
         lv_obj_set_style_text_color(r->lbl_minutes, th->primary, 0);
         if(r->wpill) lv_obj_set_style_bg_color(r->wpill, th->primary_container, 0);
         if(r->lbl_wday) lv_obj_set_style_text_color(r->lbl_wday, th->on_primary_container, 0);
         if(r->accent_fill) lv_obj_set_style_bg_color(r->accent_fill, th->primary, 0);
-        lv_obj_set_style_arc_color(r->arc_batt, th->primary, LV_PART_INDICATOR);
         lv_obj_set_style_text_color(r->lbl_bolt, th->primary, 0);
         if(r->active_dot) lv_obj_set_style_bg_color(r->active_dot, th->primary, 0);
     }
@@ -237,6 +243,8 @@ void shell_update_watchface(lv_obj_t *screen, const hw_snapshot_t *snap, bool sm
 
     int pct = (snap->battery >= 0 && snap->battery <= 100) ? snap->battery : 86;
     lv_arc_set_value(r->arc_batt, pct);
+    lv_obj_set_style_arc_color(r->arc_batt, plugged ? lv_color_hex(0x81C995) : th->primary,
+                              LV_PART_INDICATOR);
     char btxt[16];
     snprintf(btxt, sizeof(btxt), "%d", pct);
     lv_label_set_text(r->lbl_batt, btxt);
@@ -250,9 +258,14 @@ void shell_update_watchface(lv_obj_t *screen, const hw_snapshot_t *snap, bool sm
     if(snap->bt_enabled) lv_obj_remove_flag(r->lbl_bt, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(r->lbl_bt, LV_OBJ_FLAG_HIDDEN);
 
-    /* Lightning bolt shown ONLY when charging */
-    if(snap->charging) lv_obj_remove_flag(r->lbl_bolt, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(r->lbl_bolt, LV_OBJ_FLAG_HIDDEN);
+    /* Keep external power visible at the charge cap and when fully charged. */
+    if(plugged) {
+        lv_obj_remove_flag(r->lbl_bolt, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(r->lbl_status_bolt, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(r->lbl_bolt, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(r->lbl_status_bolt, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void wf_wake_scale_exec(void *var, int32_t v)
@@ -478,7 +491,7 @@ typedef struct {
     lv_obj_t *br_handle;
     int last_br;
     bool long_pressed;
-    lv_obj_t *status_wifi, *status_bt;
+    lv_obj_t *status_wifi, *status_bt, *status_bolt;
 } qs_refs_t;
 
 static void qs_apply_tile(qs_refs_t *q, int idx, bool on, const char *icon, const char *label, bool animate)
@@ -543,7 +556,7 @@ static void qs_tile_click_cb(lv_event_t *e)
     switch(idx) {
     case 0: /* Wi-Fi */
         hw_wifi_set_enabled(!snap.wifi_enabled);
-        qs_apply_tile(q, 0, !snap.wifi_enabled, M3_ICON_WIFI, "Wi-Fi", true);
+        qs_apply_tile(q, 0, !snap.wifi_enabled, M3_ICON_WIFI, "WLAN", true);
         break;
     case 1: /* 蓝牙 */
         hw_bt_set_enabled(!snap.bt_enabled);
@@ -611,8 +624,8 @@ lv_obj_t *shell_build_quick_settings(lv_obj_t *parent, const shell_cb_t *cb)
     lv_obj_set_pos(q->lbl_time, 20, 10);
 
     lv_obj_t *st_r = m3_create_clean_obj(scr);
-    lv_obj_set_size(st_r, 124, 22);
-    lv_obj_set_pos(st_r, 176, 10);
+    lv_obj_set_size(st_r, 144, 22);
+    lv_obj_set_pos(st_r, 156, 10);
     lv_obj_set_layout(st_r, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(st_r, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(st_r, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -631,6 +644,11 @@ lv_obj_t *shell_build_quick_settings(lv_obj_t *parent, const shell_cb_t *cb)
     lv_label_set_text(battery_icon, M3_ICON_BATTERY);
     lv_obj_set_style_text_font(battery_icon, &font_icon_16, 0);
     lv_obj_set_style_text_color(battery_icon, th->on_surface_variant, 0);
+    q->status_bolt = lv_label_create(st_r);
+    lv_label_set_text(q->status_bolt, M3_ICON_BOLT);
+    lv_obj_set_style_text_font(q->status_bolt, &font_icon_16, 0);
+    lv_obj_set_style_text_color(q->status_bolt, lv_color_hex(0x81C995), 0);
+    lv_obj_add_flag(q->status_bolt, LV_OBJ_FLAG_HIDDEN);
 
     q->lbl_batt = lv_label_create(st_r);
     lv_label_set_text(q->lbl_batt, "86%");
@@ -644,7 +662,7 @@ lv_obj_t *shell_build_quick_settings(lv_obj_t *parent, const shell_cb_t *cb)
         M3_ICON_VIBRATE, M3_ICON_BATT_SAVER, M3_ICON_SETTINGS
     };
     static const char *init_labels[6] = {
-        "Wi-Fi", "蓝牙", "灯效", "震动", "省电", "设置"
+        "WLAN", "蓝牙", "灯效", "震动", "省电", "设置"
     };
     static const bool init_on[6] = { true, false, true, true, false, false };
 
@@ -744,8 +762,11 @@ void shell_update_quick_settings(lv_obj_t *screen, const hw_snapshot_t *snap, bo
     else lv_obj_add_flag(q->status_wifi, LV_OBJ_FLAG_HIDDEN);
     if(snap->bt_enabled) lv_obj_remove_flag(q->status_bt, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(q->status_bt, LV_OBJ_FLAG_HIDDEN);
+    bool plugged = snap->charging || snap->ac_online || snap->usb_online;
+    if(plugged) lv_obj_remove_flag(q->status_bolt, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(q->status_bolt, LV_OBJ_FLAG_HIDDEN);
 
-    qs_apply_tile(q, 0, snap->wifi_enabled, M3_ICON_WIFI, "Wi-Fi", false);
+    qs_apply_tile(q, 0, snap->wifi_enabled, M3_ICON_WIFI, "WLAN", false);
     qs_apply_tile(q, 1, snap->bt_enabled, M3_ICON_BLUETOOTH, "蓝牙", false);
     qs_apply_tile(q, 2, snap->led_effects_enabled, M3_ICON_LIGHTBULB, "灯效", false);
 
@@ -1077,7 +1098,8 @@ static void power_btn_click_cb(lv_event_t *e)
 {
     power_btn_ctx_t *p = (power_btn_ctx_t *)lv_event_get_user_data(e);
     if(!p) return;
-    hw_haptic_confirm();
+    /* Only navigation confirms buzz; power transitions stay silent. */
+    if(p->action == 3 || p->action == 6) hw_haptic_confirm();
     switch(p->action) {
     case 0: if(p->cb && p->cb->trigger_power) p->cb->trigger_power(HW_POWER_SUSPEND); break;
     case 1: if(p->cb && p->cb->trigger_power) p->cb->trigger_power(HW_POWER_POWEROFF); break;

@@ -1,27 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-work=$(mktemp -d /tmp/opencode/sogou-bootanim-test.XXXXXXXX)
-trap 'rm -f -- "$work/player" "$work/ui-ready" "$work/bootanim.done" "$work/framebuffer"; rmdir -- "$work"' EXIT
-export BOOTANIM_TEST_DIR="$work"
-
-nix-shell -p stdenv.cc zlib --run '
-  cc -std=c11 -O2 -Wall -Wextra -Werror -DBOOTANIM_HOST_TEST \
-    sogou_bootanim.c -lz -o "$BOOTANIM_TEST_DIR/player"
-'
-python3 - "$work" "$PWD/../../bsp/assets/boot_logo/boot_anim.sba" <<'PY'
+work=$(mktemp -d "$PWD/.sogou-bootanim-test.XXXXXXXX")
+trap 'rm -f -- "$work/ui-ready" "$work/bootanim.done" "$work/framebuffer"; rmdir -- "$work"' EXIT
+python3 - "${1:?Pass the Meson bootanim-host-player executable}" "$work" \
+    "$PWD/../../bsp/assets/boot_logo/boot_anim.sba" <<'PY'
 import struct
 import subprocess
 import sys
 import zlib
 from pathlib import Path
 
-work, asset = map(Path, sys.argv[1:])
+binary, work, asset = map(Path, sys.argv[1:])
 ready, done, framebuffer = (work / name for name in ("ui-ready", "bootanim.done", "framebuffer"))
 trace = []
 timestamps = []
 with subprocess.Popen(
-    [str(work / "player"), str(asset), str(ready), str(done), str(framebuffer)],
+    [str(binary), str(asset), str(ready), str(done), str(framebuffer)],
     stdout=subprocess.PIPE,
     text=True,
 ) as player:

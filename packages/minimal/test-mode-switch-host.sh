@@ -4,6 +4,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 python3 - "$PWD/../.." <<'PY'
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,10 +12,12 @@ from pathlib import Path
 
 project = Path(sys.argv[1]).resolve()
 source = (project / "system/rootfs/overlay/usr/local/sbin/sogou-mode-switch").read_text()
+hardened_path = "export PATH=/usr/sbin:/usr/bin:/sbin:/bin"
+assert hardened_path in source
 env_lines = [line.split() for line in (project / "system/rootfs/overlay/etc/fw_env.config").read_text().splitlines()
              if line.strip() and not line.startswith("#")]
-assert env_lines == [["/dev/mmcblk0", "0x900000", "0x8000"],
-                     ["/dev/mmcblk0", "0x908000", "0x8000"]]
+assert env_lines == [["/dev/disk/by-partlabel/uboot_env", "0x0000", "0x8000"],
+                     ["/dev/disk/by-partlabel/uboot_env", "0x8000", "0x8000"]]
 hal = (project / "packages/ui/libm3/hw_hal.c").read_text()
 assert 'char *argv[] = { MINIMAL_MODE_BIN, "minimal", NULL };' in hal
 assert 'run_command(argv, out, sizeof(out), 15000)' in hal
@@ -28,7 +31,7 @@ print("PASS: HAL uses clean minimal argv; redundant env uses absolute MMC offset
 print("PASS: HAL reboot/poweroff are nonblocking; early UI explicitly conflicts/orders before shutdown with a 3s stop bound")
 
 # Each subprocess sees only these mocks: no real fw_setenv, sync or reboot.
-with tempfile.TemporaryDirectory(prefix="sogou-mode-test.", dir="/tmp/opencode") as temporary:
+with tempfile.TemporaryDirectory(prefix=".sogou-mode-test.", dir=project / "packages/minimal") as temporary:
     work = Path(temporary)
     binary = work / "sogou-minimal"
     binary.write_text("#!/bin/sh\nexit 0\n")
@@ -38,9 +41,11 @@ with tempfile.TemporaryDirectory(prefix="sogou-mode-test.", dir="/tmp/opencode")
     boot.write_text(command + "\n")
     script = work / "mode-switch"
     script.write_text(source.replace("/opt/sogou/sogou-minimal", str(binary), 1)
-                     .replace("/opt/sogou/rauc-boot.env", str(boot)))
+                     .replace("/opt/sogou/rauc-boot.env", str(boot))
+                     .replace(hardened_path, f"export PATH={shlex.quote(str(work))}:/usr/sbin:/usr/bin:/sbin:/bin"))
     stub = work / "mock"
-    stub.write_text("""#!/usr/bin/env python3
+    # A heredoc-created mock is not covered by nixpkgs patchShebangs.
+    stub.write_text(f"#!{sys.executable}\n" + """
 import json
 import os
 import sys

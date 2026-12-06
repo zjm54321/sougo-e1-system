@@ -21,8 +21,10 @@ from PIL import Image, ImageDraw, ImageFont
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(UI_DIR, "libm3")
 ASSETS_DIR = os.path.join(UI_DIR, "assets")
-LANE1_HTML = "/tmp/opencode/v51_lane1.html"
-MAT_CACHE_DIR = "/tmp/opencode/material-symbols"
+REPO_ROOT = os.path.dirname(os.path.dirname(UI_DIR))
+WORK_DIR = os.environ.get("SOGOU_WORK_DIR", os.path.join(REPO_ROOT, ".work"))
+LANE1_HTML = os.environ.get("SOGOU_FONT_HTML", os.path.join(ASSETS_DIR, "v51_lane1.html"))
+MAT_CACHE_DIR = os.environ.get("SOGOU_FONT_CACHE", os.path.join(WORK_DIR, "material-symbols"))
 MAT_VAR_TTF = os.path.join(MAT_CACHE_DIR, "MaterialSymbolsRounded.ttf")
 MAT_STATIC_TTF = os.path.join(MAT_CACHE_DIR, "MaterialSymbolsRounded-500-Fill.ttf")
 MAT_CODEPOINTS = os.path.join(MAT_CACHE_DIR, "MaterialSymbolsRounded.codepoints")

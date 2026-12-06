@@ -40,6 +40,7 @@
 #define LED_SYSFS         "/sys/class/leds/"
 #define BT_MIC_BIN        "/usr/local/sbin/sogou-bt-mic"
 #define BT_CTL_BIN        "/usr/local/sbin/sogou-bt-ctl"
+#define WIFI_CTL_BIN      "/usr/local/sbin/sogou-wifi-ctl"
 #define OTA_BIN           "/usr/local/sbin/sogou-ota"
 #define SSH_ENABLED_PATH  "/var/lib/sogou/ssh_enabled"
 #define MINIMAL_MODE_BIN  "/usr/local/sbin/sogou-mode-switch"
@@ -68,7 +69,8 @@ enum {
     JOB_MARK_TICK2 = 1u << 14,
     JOB_CONTROL    = 1u << 15,
     JOB_SSH        = 1u << 16,
-    JOB_MINIMAL    = 1u << 17
+    JOB_MINIMAL    = 1u << 17,
+    JOB_WIFI_ACTION = 1u << 18
 };
 
 typedef struct {
@@ -98,22 +100,31 @@ static struct {
     uint32_t down_ms, first_ms;
 } wake_taps;
 static int brightness_saved = 78;
+static int brightness_before_saver = 78;
 static int desired_volume = 75;
 static hw_power_cmd_t pending_power_cmd = HW_POWER_REBOOT;
 static bool desired_wifi_en = true;
 static bool desired_bt_en = false;
 static bool desired_bt_disc = false;
 static char desired_led_state[32] = "idle";
+static char charging_led_state[32] = "idle";
 static char desired_bt_mic_cmd[32] = "";
 static char desired_wifi_ssid[64] = "";
 static char desired_wifi_pass[128] = "";
 static char desired_usb_mode[24] = "composite";
 static char desired_rec_mode[24] = "auto";
-static unsigned desired_rec_rate = 48000;
+static unsigned desired_rec_rate = 96000;
 static bool desired_rec_dual_save;
 static char route_arg[64] = "";
 static hw_wifi_net_t wifi_nets[HW_MAX_WIFI_NETS];
 static int wifi_net_count = 0;
+static hw_wifi_detail_t wifi_detail;
+static char wifi_profile_uuid[40];
+typedef struct {
+    char action[16], ssid[64], mode[16];
+} wifi_action_t;
+static wifi_action_t wifi_actions[8];
+static unsigned wifi_action_read, wifi_action_write;
 static touch_point_t slots[16], pointer_pt, queue[128];
 static unsigned qread = 0, qwrite = 0;
 static bool pointer_reset_pending;
@@ -153,7 +164,8 @@ static pthread_mutex_t audio_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char applied_led_state[32];
 static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t volume_condition = PTHREAD_COND_INITIALIZER;
-static pthread_t worker, volume_worker, rec_worker;
+static pthread_cond_t led_condition = PTHREAD_COND_INITIALIZER;
+static pthread_t worker, volume_worker, rec_worker, led_worker;
 static atomic_bool stopping = false;
 static atomic_bool rec_stop_flag = false;
 static atomic_bool rec_pause_flag = false;
@@ -161,6 +173,7 @@ static atomic_int dsp_child_pid = -1;
 static atomic_int play_child_pid = -1;
 static char play_active_path[256] = "";
 static bool worker_started = false, volume_worker_started = false, rec_worker_started = false;
+static bool led_worker_started, led_requested;
 static bool volume_requested = false;
 static unsigned jobs = 0;
 static hw_snapshot_t state;
@@ -539,7 +552,7 @@ bool hw_ui_prefs_save(const hw_ui_prefs_t *prefs)
     if(!prefs || !valid_pin(prefs->pin_code) ||
        prefs->sound_mode < HW_SOUND_RING || prefs->sound_mode > HW_SOUND_SILENT ||
        prefs->theme < 0 || prefs->theme >= M3_PALETTE_COUNT ||
-       prefs->brightness < 5 || prefs->brightness > 100 ||
+       prefs->brightness < 1 || prefs->brightness > 100 ||
        prefs->haptic_level < 0 || prefs->haptic_level > 2 ||
        (prefs->auto_lock_sec != 15 && prefs->auto_lock_sec != 30 &&
         prefs->auto_lock_sec != 60 && prefs->auto_lock_sec != 120)) return false;
@@ -567,8 +580,10 @@ bool hw_ui_prefs_save(const hw_ui_prefs_t *prefs)
         pthread_mutex_unlock(&mutex);
         m3_theme_set_palette(prefs->theme);
         pthread_mutex_lock(&mutex);
-        if(!sleeping && !ramp_active)
-            write_int(BACKLIGHT_DIR "brightness", (prefs->brightness * backlight_max + 99) / 100);
+        if(!sleeping && !ramp_active) {
+            int raw = (prefs->brightness * backlight_max + 99) / 100;
+            if(write_int(BACKLIGHT_DIR "brightness", raw)) backlight_level = raw;
+        }
         pthread_mutex_unlock(&mutex);
         const char *mode = prefs->sound_mode == HW_SOUND_RING ? "ring\n" :
                            prefs->sound_mode == HW_SOUND_VIBRATE ? "vibrate\n" : "silent\n";
@@ -599,7 +614,7 @@ static void load_ui_prefs(void)
                 ui_prefs.sound_mode = (hw_sound_mode_t)v;
             if(json_get_double(buf, "theme", &v) && v >= 0 && v < M3_PALETTE_COUNT)
                 ui_prefs.theme = (m3_palette_id_t)v;
-            if(json_get_double(buf, "brightness", &v) && v >= 5 && v <= 100)
+            if(json_get_double(buf, "brightness", &v) && v >= 1 && v <= 100)
                 ui_prefs.brightness = (int)v;
             if(json_get_double(buf, "haptic_level", &v) && v >= 0 && v <= 2)
                 ui_prefs.haptic_level = (int)v;
@@ -729,7 +744,9 @@ static bool led_write(const char *name, int brightness, const char *pattern)
         if(!write_sysfs_text(path, "pattern\n")) ok = false;
         snprintf(path, sizeof(path), LED_SYSFS "%s/repeat", name);
         if(!write_int(path, -1)) ok = false;
-        snprintf(path, sizeof(path), LED_SYSFS "%s/pattern", name);
+        snprintf(path, sizeof(path), LED_SYSFS "%s/hw_pattern", name);
+        if(access(path, W_OK) != 0)
+            snprintf(path, sizeof(path), LED_SYSFS "%s/pattern", name);
         if(!write_sysfs_text(path, pattern)) ok = false;
     }
     return ok;
@@ -738,14 +755,20 @@ static bool led_write(const char *name, int brightness, const char *pattern)
 static bool apply_led_state(const char *st)
 {
     int red = 0, green = 0, blue = 0, key = 0;
-    const char *pattern = NULL;
-    if(strcmp(st, "recording") == 0) { red = 14; key = 255; }
+    const char *red_pattern = NULL, *green_pattern = NULL, *key_pattern = NULL;
+    if(strcmp(st, "recording") == 0) {
+        red_pattern = "4 900 16 900 4 200\n";
+        key_pattern = "40 900 255 900 40 200\n";
+    }
     else if(strcmp(st, "paused") == 0 || strcmp(st, "recording_pause") == 0)
-        pattern = "255 120 255 0 0 120 0 0 255 120 255 0 0 650 0 0\n";
+        key_pattern = "255 120 255 0 0 120 0 0 255 120 255 0 0 650 0 0\n";
     else if(strcmp(st, "bt_mic") == 0) blue = 16;
-    else if(strcmp(st, "charging") == 0) { red = 48; green = 16; }
+    else if(strcmp(st, "charging") == 0) {
+        red_pattern = "16 900 48 900 16 400\n";
+        green_pattern = "5 900 16 900 5 400\n";
+    }
     else if(strcmp(st, "full") == 0) green = 28;
-    else if(strcmp(st, "test") == 0) { red = 32; green = 24; blue = 32; }
+    else if(strcmp(st, "test") == 0) { red = 32; green = 24; blue = 32; key = 255; }
     else if(strcmp(st, "idle") != 0 && strcmp(st, "sleep") != 0) return false;
 
     pthread_mutex_lock(&led_mutex);
@@ -753,10 +776,10 @@ static bool apply_led_state(const char *st)
         pthread_mutex_unlock(&led_mutex);
         return true;
     }
-    bool ok = led_write("red", red, NULL);
-    if(!led_write("green", green, NULL)) ok = false;
+    bool ok = led_write("red", red, red_pattern);
+    if(!led_write("green", green, green_pattern)) ok = false;
     if(!led_write("blue", blue, NULL)) ok = false;
-    if(!led_write("key_led", key, pattern)) ok = false;
+    if(!led_write("key_led", key, key_pattern)) ok = false;
     if(ok) snprintf(applied_led_state, sizeof(applied_led_state), "%s", st);
     pthread_mutex_unlock(&led_mutex);
     if(!ok) fprintf(stderr, "sogou: LED state %s could not be applied\n", st);
@@ -765,9 +788,6 @@ static bool apply_led_state(const char *st)
 
 static void refresh_charging_led(void)
 {
-    pthread_mutex_lock(&mutex);
-    bool idle = state.led_effects_enabled && !sleeping && strcmp(desired_led_state, "idle") == 0;
-    if(!idle) { pthread_mutex_unlock(&mutex); return; }
     char status[32] = "";
     bool online = read_int("/sys/class/power_supply/ac/online", 0) == 1 ||
                   read_int("/sys/class/power_supply/usb/online", 0) == 1;
@@ -776,17 +796,42 @@ static void refresh_charging_led(void)
     int capacity = read_int(BATT_SYSFS "capacity", -1);
     const char *st = online && (strcmp(status, "Full") == 0 || capacity >= limit) ? "full" :
                      online && strcmp(status, "Charging") == 0 ? "charging" : "idle";
-    apply_led_state(st);
+    pthread_mutex_lock(&mutex);
+    snprintf(charging_led_state, sizeof(charging_led_state), "%s", st);
+    led_requested = true;
+    pthread_cond_signal(&led_condition);
     pthread_mutex_unlock(&mutex);
+}
+
+/* UI callbacks only publish state. A dedicated thread owns every normal LED
+ * sysfs write, so a slow AW2015 I2C transfer cannot block LVGL or snapshots. */
+static void *led_main(void *unused)
+{
+    (void)unused;
+    while(!atomic_load(&stopping)) {
+        char effect[32];
+        pthread_mutex_lock(&mutex);
+        while(!led_requested && !atomic_load(&stopping))
+            pthread_cond_wait(&led_condition, &mutex);
+        led_requested = false;
+        const char *st = sleeping || !state.led_effects_enabled ? "sleep" :
+                         strcmp(desired_led_state, "idle") == 0 ? charging_led_state :
+                         desired_led_state;
+        snprintf(effect, sizeof(effect), "%s", st);
+        pthread_mutex_unlock(&mutex);
+        if(atomic_load(&stopping)) break;
+        apply_led_state(effect);
+    }
+    return NULL;
 }
 
 void hw_led_state(const char *st)
 {
     if(!st || !st[0]) return;
     pthread_mutex_lock(&mutex);
-    bool allowed = state.led_effects_enabled || strcmp(st, "sleep") == 0 || strcmp(st, "idle") == 0;
-    snprintf(desired_led_state, sizeof(desired_led_state), "%s", allowed ? st : "idle");
-    apply_led_state(desired_led_state);
+    snprintf(desired_led_state, sizeof(desired_led_state), "%s", st);
+    led_requested = true;
+    pthread_cond_signal(&led_condition);
     pthread_mutex_unlock(&mutex);
 }
 
@@ -795,21 +840,21 @@ void hw_set_led_effects_enabled(bool enabled)
     pthread_mutex_lock(&mutex);
     state.led_effects_enabled = enabled;
     state.revision++;
+    led_requested = true;
+    pthread_cond_signal(&led_condition);
     pthread_mutex_unlock(&mutex);
-    hw_led_state(enabled ? "idle" : "sleep");
 }
 
 void hw_set_power_saver(bool enabled)
 {
     pthread_mutex_lock(&mutex);
+    bool changed = state.power_saver_enabled != enabled;
+    if(enabled && changed) brightness_before_saver = brightness_saved;
+    int restore = brightness_before_saver;
     state.power_saver_enabled = enabled;
     state.revision++;
     pthread_mutex_unlock(&mutex);
-    if(enabled) {
-        if(brightness_saved > 35) hw_set_brightness(35);
-    } else {
-        if(brightness_saved < 75) hw_set_brightness(78);
-    }
+    if(changed) hw_set_brightness(enabled ? 1 : restore);
     hw_post_notice(enabled ? "已开启省电模式" : "已关闭省电模式");
 }
 
@@ -898,14 +943,18 @@ bool hw_battery_cfg_save(const hw_battery_cfg_t *cfg)
 static void prepare_speaker_mixer(void)
 {
     char out[256];
-    char *c1[] = { "/usr/bin/amixer", "-q", "-c", "0", "sset", "spk switch", "on", NULL };
-    char *c2[] = { "/usr/bin/amixer", "-q", "-c", "0", "sset", "Line Out Playback Volume", "3,3", NULL };
-    char *c3[] = { "/usr/bin/amixer", "-q", "-c", "0", "sset", "DAC HPMIX", "1,1", NULL };
-    char *c4[] = { "/usr/bin/amixer", "-q", "-c", "0", "sset", "Headphone Playback Switch", "on,on", NULL };
+    /* Speaker DAPM is enabled at boot; never bypass DAC settling by driving
+     * the legacy raw PA GPIO mixer switch around a playback operation. */
+    char *c1[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Line Out Playback Switch'", "on,on", NULL };
+    char *c2[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Line Out Playback Volume'", "3,3", NULL };
+    char *c3[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='DAC HPMIX Playback Volume'", "1,1", NULL }; /* range 0..1 -> hw 1..2 (0 dB) */
+    char *c4[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Headphone Playback Switch'", "on,on", NULL };
+    char *c5[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Speaker Switch'", "on", NULL };
     run_command(c1, out, sizeof(out), 1500);
     run_command(c2, out, sizeof(out), 1500);
     run_command(c3, out, sizeof(out), 1500);
     run_command(c4, out, sizeof(out), 1500);
+    run_command(c5, out, sizeof(out), 1500);
 }
 
 static bool find_mixer(void)
@@ -962,7 +1011,8 @@ static void mixer_volume(bool set)
         return;
     }
     snprintf(value, sizeof(value), "%d%%", requested);
-    char *argv[] = { "/usr/bin/amixer", "-c", "0", set ? "sset" : "sget", mixer_control, set ? value : NULL, NULL };
+    char *argv[] = { "/usr/bin/amixer", "-c", "0", set ? "sset" : "sget", mixer_control,
+                     set ? value : NULL, (set && requested > 0) ? "unmute" : NULL, NULL };
     int rc = run_command(argv, output, sizeof(output), 2000);
     if(rc != 0) {
         pthread_mutex_lock(&mutex);
@@ -1111,15 +1161,180 @@ static void refresh_bt_mic_state_locked_free(void)
     pthread_mutex_unlock(&mutex);
 }
 
+static bool nmcli_value(const char *output, const char *key, char *out, size_t size)
+{
+    size_t key_len = strlen(key);
+    const char *line = output;
+    while(line && *line) {
+        if(strncmp(line, key, key_len) == 0 && line[key_len] == ':') {
+            const char *value = line + key_len + 1;
+            size_t len = strcspn(value, "\r\n");
+            if(len >= size) len = size - 1;
+            memcpy(out, value, len);
+            out[len] = 0;
+            return true;
+        }
+        line = strchr(line, '\n');
+        if(line) line++;
+    }
+    return false;
+}
+
+/* No rescan is needed to discover a boot-time auto-connection. Query the
+ * active NM profile and link on every stats poll, entirely off the UI thread. */
+static void poll_wifi(hw_snapshot_t *next, hw_wifi_detail_t *detail, char uuid[40])
+{
+    memset(detail, 0, sizeof(*detail));
+    detail->signal_dbm = -127;
+    snprintf(detail->mac_mode, sizeof(detail->mac_mode), "permanent");
+    snprintf(detail->security, sizeof(detail->security), "未知");
+    snprintf(detail->network_type, sizeof(detail->network_type), "未知");
+    uuid[0] = 0;
+    next->wifi = false;
+    next->wifi_enabled = false;
+    next->wifi_ssid[0] = 0;
+    snprintf(next->ip, sizeof(next->ip), "未连接");
+
+    struct ifaddrs *addresses = NULL;
+    if(getifaddrs(&addresses) == 0) {
+        for(struct ifaddrs *p = addresses; p; p = p->ifa_next) {
+            if(!p->ifa_addr || p->ifa_addr->sa_family != AF_INET ||
+               strcmp(p->ifa_name, "wlan0") != 0) continue;
+            struct sockaddr_in *addr = (struct sockaddr_in *)p->ifa_addr;
+            inet_ntop(AF_INET, &addr->sin_addr, detail->ip, sizeof(detail->ip));
+            break;
+        }
+        freeifaddrs(addresses);
+    }
+
+    char output[2048] = "", value[192] = "", operstate[32] = "";
+    if(read_text("/sys/class/net/wlan0/operstate", operstate, sizeof(operstate)))
+        next->wifi_enabled = strcmp(operstate, "down") != 0;
+    char *dev[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f",
+                   "GENERAL.STATE,GENERAL.CON-UUID,IP4.GATEWAY,IP4.DNS",
+                   "device", "show", "wlan0", NULL };
+    if(run_command(dev, output, sizeof(output), 2000) == 0) {
+        if(nmcli_value(output, "GENERAL.STATE", value, sizeof(value))) {
+            int status = (int)strtol(value, NULL, 10);
+            next->wifi_enabled = status >= 30;
+            detail->connected = status == 100;
+        }
+        nmcli_value(output, "GENERAL.CON-UUID", uuid, 40);
+        if(strcmp(uuid, "--") == 0) uuid[0] = 0;
+        nmcli_value(output, "IP4.GATEWAY", detail->gateway, sizeof(detail->gateway));
+        if(strcmp(detail->gateway, "--") == 0) detail->gateway[0] = 0;
+        for(int i = 1; i <= 4; i++) {
+            char key[24], dns[64];
+            snprintf(key, sizeof(key), "IP4.DNS[%d]", i);
+            if(!nmcli_value(output, key, dns, sizeof(dns))) break;
+            size_t used = strlen(detail->dns);
+            snprintf(detail->dns + used, sizeof(detail->dns) - used,
+                     "%s%.39s", used ? ", " : "", dns);
+        }
+    }
+    if(uuid[0]) {
+        char *profile[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f",
+                            "802-11-wireless.ssid,802-11-wireless.cloned-mac-address,"
+                            "802-11-wireless-security.key-mgmt,ipv4.method",
+                            "connection", "show", "uuid", uuid, NULL };
+        if(run_command(profile, output, sizeof(output), 2000) == 0) {
+            nmcli_value(output, "802-11-wireless.ssid", detail->ssid, sizeof(detail->ssid));
+            if(nmcli_value(output, "802-11-wireless.cloned-mac-address", value, sizeof(value)) &&
+               (strcmp(value, "random") == 0 || strcmp(value, "stable") == 0 ||
+                strcmp(value, "stable-ssid") == 0))
+                snprintf(detail->mac_mode, sizeof(detail->mac_mode), "random");
+            if(nmcli_value(output, "ipv4.method", value, sizeof(value)))
+                snprintf(detail->network_type, sizeof(detail->network_type), "%s",
+                         strcmp(value, "auto") == 0 ? "DHCP" :
+                         strcmp(value, "manual") == 0 ? "静态" : "未知");
+            if(nmcli_value(output, "802-11-wireless-security.key-mgmt", value, sizeof(value))) {
+                const char *security = strcmp(value, "wpa-psk") == 0 ? "WPA2-PSK" :
+                                       strcmp(value, "sae") == 0 ? "WPA3-SAE" :
+                                       strcmp(value, "wpa-eap") == 0 ? "WPA2-EAP" :
+                                       strcmp(value, "owe") == 0 ? "OWE" :
+                                       strcmp(value, "none") == 0 ? "WEP" : "开放";
+                snprintf(detail->security, sizeof(detail->security), "%s", security);
+            }
+        }
+    }
+
+    /* Debian ships wpa_cli, not iw. Match sogou-wifi-ctl details' live
+     * signal_poll source without spawning its extra NetworkManager queries. */
+    if(detail->connected) {
+        char *link[] = { "/usr/sbin/wpa_cli", "-p", "/run/wpa_supplicant",
+                         "-i", "wlan0", "signal_poll", NULL };
+        if(run_command(link, output, sizeof(output), 3500) == 0) {
+            char *save = NULL;
+            for(char *line = strtok_r(output, "\n", &save); line;
+                line = strtok_r(NULL, "\n", &save)) {
+                char *end = NULL;
+                if(strncmp(line, "RSSI=", 5) == 0) {
+                    long signal = strtol(line + 5, &end, 10);
+                    if(end != line + 5 && (*end == 0 || *end == '\r') &&
+                       signal >= -126 && signal <= 0)
+                        detail->signal_dbm = (int)signal;
+                } else if(strncmp(line, "FREQUENCY=", 10) == 0) {
+                    long freq = strtol(line + 10, &end, 10);
+                    if(end != line + 10 && (*end == 0 || *end == '\r') &&
+                       freq > 0 && freq <= 100000)
+                        detail->frequency_mhz = (int)freq;
+                }
+            }
+        }
+    }
+    char *aps[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f",
+                   "IN-USE,SSID,SIGNAL,FREQ,SECURITY", "device", "wifi", "list",
+                   "ifname", "wlan0", "--rescan", "no", NULL };
+    if(detail->connected && run_command(aps, output, sizeof(output), 2000) == 0) {
+        char *save = NULL;
+        for(char *line = strtok_r(output, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            if(strncmp(line, "*:", 2) != 0) continue;
+            char *security = strrchr(line, ':');
+            if(!security) continue;
+            *security++ = 0;
+            char *freq = strrchr(line, ':');
+            if(!freq) continue;
+            *freq++ = 0;
+            char *signal = strrchr(line, ':');
+            if(!signal) continue;
+            *signal++ = 0;
+            snprintf(detail->ssid, sizeof(detail->ssid), "%.63s", line + 2);
+            detail->signal_pct = clamp_i((int)strtol(signal, NULL, 10), 0, 100);
+            if(!detail->frequency_mhz)
+                detail->frequency_mhz = (int)strtol(freq, NULL, 10);
+            /* The active profile determines authentication; a mixed WPA2/3
+             * AP advertisement must not turn WPA2-PSK or EAP into WPA3-SAE. */
+            if(strcmp(detail->security, "未知") == 0) {
+                snprintf(detail->security, sizeof(detail->security), "%s",
+                         strstr(security, "WPA3") ? "WPA3-SAE" :
+                         strstr(security, "WPA2") ? "WPA2-PSK" :
+                         strstr(security, "WPA") ? "WPA-PSK" :
+                         strstr(security, "WEP") ? "WEP" : "开放");
+            }
+            break;
+        }
+    }
+    if(detail->signal_dbm != -127)
+        detail->signal_pct = clamp_i((detail->signal_dbm + 100) * 2, 0, 100);
+    next->wifi = detail->connected;
+    if(detail->connected) {
+        next->wifi_enabled = true;
+        snprintf(next->wifi_ssid, sizeof(next->wifi_ssid), "%s", detail->ssid);
+        if(detail->ip[0]) snprintf(next->ip, sizeof(next->ip), "%s", detail->ip);
+    } else {
+        detail->ssid[0] = detail->ip[0] = detail->gateway[0] = detail->dns[0] = 0;
+    }
+}
+
 static void update_stats(void)
 {
     hw_snapshot_t next;
     hw_snapshot(&next);
 
     next.battery = -1;
-    next.charging = false;
     next.usb_online = read_int("/sys/class/power_supply/usb/online", 0) > 0;
     next.ac_online  = read_int("/sys/class/power_supply/ac/online", 0) > 0;
+    next.charging = next.ac_online || next.usb_online;
     next.battery_volts = -1.0f;
     next.battery_ma = 0;
     snprintf(next.battery_status, sizeof(next.battery_status), "未知");
@@ -1156,10 +1371,9 @@ static void update_stats(void)
                            : strcmp(text, "Discharging") == 0 ? "使用电池"
                            : strcmp(text, "Not charging") == 0 ? "未充电" : text;
             snprintf(next.battery_status, sizeof(next.battery_status), "%.31s", zh);
-            if(strcmp(text, "Charging") == 0) next.charging = true;
+            next.charging = strcmp(text, "Charging") == 0 ||
+                            ((next.ac_online || next.usb_online) && strcmp(text, "Discharging") != 0);
         }
-        if((next.usb_online || next.ac_online) && strcmp(next.battery_status, "使用电池") != 0)
-            next.charging = true;
 
         snprintf(path, sizeof(path), "%s/voltage_now", found_base);
         int uv = read_int(path, -1);
@@ -1207,23 +1421,9 @@ static void update_stats(void)
         next.disk_used_gib  = (double)(fs.f_blocks - fs.f_bavail) * fs.f_frsize / 1073741824.0;
     }
 
-    snprintf(next.ip, sizeof(next.ip), "未连接");
-    next.wifi = false;
-    struct ifaddrs *addresses = NULL;
-    if(getifaddrs(&addresses) == 0) {
-        for(struct ifaddrs *p = addresses; p; p = p->ifa_next) {
-            if(!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || strcmp(p->ifa_name, "lo") == 0) continue;
-            struct sockaddr_in *addr = (struct sockaddr_in *)p->ifa_addr;
-            if(strcmp(p->ifa_name, "wlan0") == 0 || strcmp(next.ip, "未连接") == 0)
-                inet_ntop(AF_INET, &addr->sin_addr, next.ip, sizeof(next.ip));
-            if(strcmp(p->ifa_name, "wlan0") == 0) next.wifi = true;
-        }
-        freeifaddrs(addresses);
-    }
-    char wstate[32] = {0};
-    if(read_text("/sys/class/net/wlan0/operstate", wstate, sizeof(wstate))) {
-        next.wifi_enabled = next.wifi || strcmp(wstate, "down") != 0;
-    }
+    hw_wifi_detail_t detail;
+    char profile_uuid[40];
+    poll_wifi(&next, &detail, profile_uuid);
 
     probe_bluetooth(&next.bt_present, &next.bt_enabled);
     probe_usb_gadget(next.usb_mode, sizeof(next.usb_mode), next.usb_mode_id, sizeof(next.usb_mode_id));
@@ -1250,6 +1450,16 @@ static void update_stats(void)
     state.disk_used_gib = next.disk_used_gib;
     state.wifi = next.wifi;
     state.wifi_enabled = next.wifi_enabled;
+    wifi_detail = detail;
+    snprintf(wifi_profile_uuid, sizeof(wifi_profile_uuid), "%s", profile_uuid);
+    snprintf(state.wifi_ssid, sizeof(state.wifi_ssid), "%s", next.wifi_ssid);
+    if(next.wifi)
+        snprintf(state.wifi_status, sizeof(state.wifi_status), "已连接 %.63s", next.wifi_ssid);
+    else if(!state.wifi_scanning)
+        snprintf(state.wifi_status, sizeof(state.wifi_status), "%s",
+                 next.wifi_enabled ? "未连接" : "WLAN 已关闭");
+    for(int i = 0; i < wifi_net_count; i++)
+        wifi_nets[i].connected = next.wifi && strcmp(wifi_nets[i].ssid, next.wifi_ssid) == 0;
     state.bt_present = next.bt_present;
     state.bt_enabled = next.bt_enabled;
     state.battery_cfg = bcfg;
@@ -1327,9 +1537,11 @@ static void audio_beep(void)
 
 static void audio_rec_play(void)
 {
+    pthread_mutex_lock(&audio_mutex);
     pthread_mutex_lock(&mutex);
     if(state.dsp.recording) {
         pthread_mutex_unlock(&mutex);
+        pthread_mutex_unlock(&audio_mutex);
         hw_post_notice("请先停止当前录音");
         return;
     }
@@ -1338,6 +1550,7 @@ static void audio_rec_play(void)
     state.revision++;
     pthread_mutex_unlock(&mutex);
 
+    hw_playback_stop();
     const char *wav_path = "/tmp/sogou-selftest.wav";
     const char *st_path = "/tmp/sogou-selftest.json";
     unlink(wav_path);
@@ -1349,7 +1562,7 @@ static void audio_rec_play(void)
     const char *dsp = find_dsp_binary();
     if(dsp) {
         char *argv[] = { (char *)dsp, "--mode", "auto", "--out", (char *)wav_path,
-                         "--duration", "3", "--status-file", (char *)st_path, NULL };
+                         "--duration", "3", "--nr", "on", "--status-file", (char *)st_path, NULL };
         int rc = run_command(argv, out, sizeof(out), 8000);
         struct stat st;
         if(rc == 0 && stat(wav_path, &st) == 0 && st.st_size > 44) {
@@ -1387,6 +1600,7 @@ static void audio_rec_play(void)
         state.revision++;
         pthread_mutex_unlock(&mutex);
     }
+    pthread_mutex_unlock(&audio_mutex);
 }
 
 static bool is_saved_ssid(const char *saved_buf, const char *ssid)
@@ -1403,7 +1617,7 @@ static void wifi_scan(void)
 {
     pthread_mutex_lock(&mutex);
     state.wifi_scanning = true;
-    snprintf(state.wifi_status, sizeof(state.wifi_status), "正在扫描 Wi-Fi…");
+    snprintf(state.wifi_status, sizeof(state.wifi_status), "正在扫描 WLAN…");
     state.revision++;
     pthread_mutex_unlock(&mutex);
 
@@ -1412,7 +1626,7 @@ static void wifi_scan(void)
     run_command(sargv, saved_out, sizeof(saved_out), 4000);
 
     char output[2048] = {0};
-    char *argv[] = { "/usr/bin/nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "ifname", "wlan0", "--rescan", "yes", NULL };
+    char *argv[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "ifname", "wlan0", "--rescan", "yes", NULL };
     int rc = run_command(argv, output, sizeof(output), 10000);
     char formatted[1024] = "";
     hw_wifi_net_t found[HW_MAX_WIFI_NETS];
@@ -1436,7 +1650,8 @@ static void wifi_scan(void)
                         bool in_use = (strcmp(line, "*") == 0);
                         const char *ssid = first_colon + 1;
                         if(ssid[0]) {
-                            int s = clamp_i((int)strtol(sig, NULL, 10), 0, 100);
+                             int s = clamp_i((int)strtol(sig, NULL, 10), 0, 100);
+                             if(in_use) snprintf(active_ssid, sizeof(active_ssid), "%.63s", ssid);
                             bool dup = false;
                             for(int k = 0; k < HW_MAX_WIFI_NETS && k < found_cnt; k++) {
                                 if(strcmp(found[k].ssid, ssid) == 0) {
@@ -1473,9 +1688,9 @@ static void wifi_scan(void)
     if(found_cnt > 0) memcpy(wifi_nets, found, (size_t)found_cnt * sizeof(found[0]));
     if(active_ssid[0]) snprintf(state.wifi_ssid, sizeof(state.wifi_ssid), "%s", active_ssid);
     snprintf(state.wifi_list, sizeof(state.wifi_list), "%s",
-             rc == 0 ? (formatted[0] ? formatted : "未发现无线网络") : "Wi-Fi 扫描不可用");
+              rc == 0 ? (formatted[0] ? formatted : "未发现无线网络") : "WLAN 扫描不可用");
     snprintf(state.wifi_status, sizeof(state.wifi_status),
-             rc == 0 ? (found_cnt > 0 ? "扫描完成" : "未发现附近网络") : "Wi-Fi 扫描不可用");
+              rc == 0 ? (found_cnt > 0 ? "扫描完成" : "未发现附近网络") : "WLAN 扫描不可用");
     state.revision++;
     pthread_mutex_unlock(&mutex);
 }
@@ -1543,6 +1758,9 @@ void hw_wifi_connect(const char *ssid, const char *password)
         state.wifi_enabled = true;
         snprintf(state.wifi_ssid, sizeof(state.wifi_ssid), "%.63s", ssid);
         snprintf(state.wifi_status, sizeof(state.wifi_status), "已连接 %.32s", ssid);
+        wifi_detail.connected = true;
+        snprintf(wifi_detail.ssid, sizeof(wifi_detail.ssid), "%.63s", ssid);
+        snprintf(wifi_detail.ip, sizeof(wifi_detail.ip), "%s", state.ip);
         for(int i = 0; i < wifi_net_count; i++) {
             bool match = (strcmp(wifi_nets[i].ssid, ssid) == 0);
             wifi_nets[i].connected = match;
@@ -1556,6 +1774,146 @@ void hw_wifi_connect(const char *ssid, const char *password)
     state.revision++;
     pthread_mutex_unlock(&mutex);
     schedule(JOB_WIFI_CONN);
+}
+
+void hw_wifi_get_detail(hw_wifi_detail_t *out)
+{
+    if(!out) return;
+    pthread_mutex_lock(&mutex);
+    *out = wifi_detail;
+    pthread_mutex_unlock(&mutex);
+}
+
+static void queue_wifi_action(const char *action, const char *ssid, const char *mode)
+{
+    pthread_mutex_lock(&mutex);
+    if(smoke_mode) {
+        if(strcmp(action, "mac-mode") == 0) {
+            snprintf(wifi_detail.mac_mode, sizeof(wifi_detail.mac_mode), "%s", mode);
+        } else {
+            for(int i = 0; i < wifi_net_count; i++) {
+                if(strcmp(action, "forget") == 0 && ssid && strcmp(wifi_nets[i].ssid, ssid) == 0)
+                    wifi_nets[i].saved = false;
+                wifi_nets[i].connected = false;
+            }
+            state.wifi = false;
+            state.wifi_ssid[0] = 0;
+            snprintf(state.ip, sizeof(state.ip), "未连接");
+            snprintf(state.wifi_status, sizeof(state.wifi_status), "未连接");
+            wifi_detail.connected = false;
+            wifi_detail.ssid[0] = wifi_detail.ip[0] = 0;
+        }
+        state.revision++;
+        pthread_mutex_unlock(&mutex);
+        return;
+    }
+    unsigned next = (wifi_action_write + 1u) % 8u;
+    if(next == wifi_action_read) {
+        pthread_mutex_unlock(&mutex);
+        hw_post_notice("WLAN 操作队列已满");
+        return;
+    }
+    wifi_action_t *cmd = &wifi_actions[wifi_action_write];
+    snprintf(cmd->action, sizeof(cmd->action), "%s", action);
+    snprintf(cmd->ssid, sizeof(cmd->ssid), "%s", ssid ? ssid : "");
+    snprintf(cmd->mode, sizeof(cmd->mode), "%s", mode ? mode : "");
+    wifi_action_write = next;
+    jobs |= JOB_WIFI_ACTION;
+    pthread_cond_signal(&condition);
+    pthread_mutex_unlock(&mutex);
+}
+
+void hw_wifi_disconnect(void) { queue_wifi_action("disconnect", NULL, NULL); }
+void hw_wifi_forget(const char *ssid)
+{
+    if(ssid && ssid[0]) queue_wifi_action("forget", ssid, NULL);
+}
+void hw_wifi_set_mac_mode(const char *ssid, const char *mode)
+{
+    if(!ssid || !ssid[0] || !mode || (strcmp(mode, "permanent") && strcmp(mode, "random"))) return;
+    queue_wifi_action("mac-mode", ssid, mode);
+}
+
+static void run_wifi_actions(void)
+{
+    for(;;) {
+        wifi_action_t cmd;
+        char uuid[40] = "";
+        pthread_mutex_lock(&mutex);
+        if(wifi_action_read == wifi_action_write) {
+            pthread_mutex_unlock(&mutex);
+            break;
+        }
+        cmd = wifi_actions[wifi_action_read];
+        wifi_action_read = (wifi_action_read + 1u) % 8u;
+        if(strcmp(cmd.ssid, wifi_detail.ssid) == 0)
+            snprintf(uuid, sizeof(uuid), "%s", wifi_profile_uuid);
+        pthread_mutex_unlock(&mutex);
+
+        char out[256] = "";
+        int rc = -1;
+        if(strcmp(cmd.action, "disconnect") == 0) {
+            char *argv[] = { "/usr/bin/nmcli", "device", "disconnect", "wlan0", NULL };
+            rc = run_command(argv, out, sizeof(out), 5000);
+        } else if(strcmp(cmd.action, "mac-mode") == 0 && access(WIFI_CTL_BIN, X_OK) == 0) {
+            char *argv[] = { WIFI_CTL_BIN, "mac-mode", cmd.ssid, cmd.mode, NULL };
+            rc = run_command(argv, out, sizeof(out), 15000);
+        } else {
+            /* The detail page acts on the active SSID. Use the active profile's
+             * UUID, not its arbitrary connection name, for NM operations. */
+            if(!uuid[0]) {
+                char profiles[2048];
+                char *list[] = { "/usr/bin/nmcli", "-t", "-f", "UUID,TYPE",
+                                 "connection", "show", NULL };
+                if(run_command(list, profiles, sizeof(profiles), 2000) == 0) {
+                    char *save = NULL;
+                    for(char *line = strtok_r(profiles, "\n", &save); line;
+                        line = strtok_r(NULL, "\n", &save)) {
+                        char *type = strchr(line, ':');
+                        if(!type) continue;
+                        *type++ = 0;
+                        if(strcmp(type, "802-11-wireless") && strcmp(type, "wifi")) continue;
+                        char *ssid[] = { "/usr/bin/nmcli", "--escape", "no", "-g", "802-11-wireless.ssid",
+                                         "connection", "show", "uuid", line, NULL };
+                        if(run_command(ssid, out, sizeof(out), 2000) != 0) continue;
+                        out[strcspn(out, "\r\n")] = 0;
+                        if(strcmp(out, cmd.ssid) == 0) {
+                            snprintf(uuid, sizeof(uuid), "%.39s", line);
+                            break;
+                        }
+                    }
+                }
+            }
+            if(uuid[0] && strcmp(cmd.action, "forget") == 0) {
+                char *argv[] = { "/usr/bin/nmcli", "connection", "delete", "uuid", uuid, NULL };
+                rc = run_command(argv, out, sizeof(out), 5000);
+            } else if(uuid[0] && strcmp(cmd.action, "mac-mode") == 0) {
+                char *modify[] = { "/usr/bin/nmcli", "connection", "modify", "uuid", uuid,
+                                   "802-11-wireless.cloned-mac-address", cmd.mode, NULL };
+                rc = run_command(modify, out, sizeof(out), 5000);
+                if(rc == 0) {
+                    char *up[] = { "/usr/bin/nmcli", "connection", "up", "uuid", uuid,
+                                   "ifname", "wlan0", NULL };
+                    rc = run_command(up, out, sizeof(out), 15000);
+                }
+            }
+        }
+        if(rc != 0) {
+            fprintf(stderr, "sogou: WLAN %s failed (exit %d): %s\n", cmd.action, rc, out);
+            hw_post_notice("WLAN 操作失败");
+        } else if(strcmp(cmd.action, "mac-mode") == 0) {
+            hw_post_notice(strcmp(cmd.mode, "random") == 0 ? "已使用随机 MAC" : "已使用固定设备 MAC");
+        } else {
+            hw_post_notice(strcmp(cmd.action, "forget") == 0 ? "已忘记网络" : "已断开连接");
+        }
+        update_stats();
+        if(rc == 0 && strcmp(cmd.action, "forget") == 0) {
+            pthread_mutex_lock(&mutex);
+            for(int i = 0; i < wifi_net_count; i++)
+                if(strcmp(wifi_nets[i].ssid, cmd.ssid) == 0) wifi_nets[i].saved = false;
+            pthread_mutex_unlock(&mutex);
+        }
+    }
 }
 
 /* =========================================================================
@@ -2461,6 +2819,7 @@ static void *worker_main(void *unused)
         if(pending & JOB_REC_PLAY) audio_rec_play();
         if(pending & JOB_WIFI) wifi_scan();
         if(pending & JOB_WIFI_CONN) wifi_connect_job(w_ssid, w_pass);
+        if(pending & JOB_WIFI_ACTION) run_wifi_actions();
         if(pending & JOB_BT_DISC) {
             char out[256];
             int rc = -1;
@@ -2531,7 +2890,7 @@ static void *worker_main(void *unused)
             char *argv[] = { "/usr/bin/nmcli", "radio", "wifi", wifi_en ? "on" : "off", NULL };
             int rc = run_command(argv, out, sizeof(out), 4000);
             update_stats();
-            hw_post_notice(rc == 0 ? (wifi_en ? "Wi-Fi 已开启" : "Wi-Fi 已关闭") : "Wi-Fi 开关不可用");
+            hw_post_notice(rc == 0 ? (wifi_en ? "WLAN 已开启" : "WLAN 已关闭") : "WLAN 开关不可用");
         }
         if(pending & JOB_BT_TOG) {
             char out[128];
@@ -2548,8 +2907,7 @@ static void *worker_main(void *unused)
             if(pcmd == HW_POWER_SUSPEND) {
                 do_suspend_to_ram();
             } else {
-                hw_haptic_force_ms(80, 0xC000);
-                usleep(100000);
+                /* sogou-final-haptic owns the sole shutdown/reboot pulse. */
                 apply_led_state("sleep");
                 sync();
                 char out[256];
@@ -2683,7 +3041,7 @@ int hw_init(bool smoke, hw_key_cb_t callback)
     snprintf(state.usb_mode_id, sizeof(state.usb_mode_id), "charge");
     snprintf(state.usb_mode, sizeof(state.usb_mode), "仅充电 (就绪)");
     snprintf(state.dsp.rec_mode, sizeof(state.dsp.rec_mode), "auto");
-    desired_rec_rate = 48000;
+    desired_rec_rate = 96000;
     desired_rec_dual_save = false;
     snprintf(desired_rec_mode, sizeof(desired_rec_mode), "auto");
     if(!smoke) {
@@ -2703,7 +3061,7 @@ int hw_init(bool smoke, hw_key_cb_t callback)
     state.dsp.doa_deg = 0.0f;
     snprintf(state.audio, sizeof(state.audio), "声卡检测中…");
     snprintf(state.audio_test_status, sizeof(state.audio_test_status), "点击开始扬声器与 8 麦自检");
-    snprintf(state.wifi_list, sizeof(state.wifi_list), "点击扫描附近 Wi-Fi");
+    snprintf(state.wifi_list, sizeof(state.wifi_list), "点击扫描附近 WLAN");
     snprintf(state.wifi_status, sizeof(state.wifi_status), "点击扫描附近网络");
 
     struct utsname sys;
@@ -2776,6 +3134,13 @@ int hw_init(bool smoke, hw_key_cb_t callback)
         wifi_nets[1] = (hw_wifi_net_t){ "Sogou-Lab", 78, true, true, false };
         wifi_nets[2] = (hw_wifi_net_t){ "Office-Guest", 65, false, false, false };
         wifi_nets[3] = (hw_wifi_net_t){ "Pixel-Hotspot", 84, true, false, false };
+        wifi_detail = (hw_wifi_detail_t){
+            .connected = true, .signal_dbm = -55, .signal_pct = 90, .frequency_mhz = 2437,
+            .ssid = "Studio-5G", .security = "WPA2-PSK", .network_type = "DHCP",
+            .ip = "192.168.1.244", .gateway = "192.168.1.1",
+            .dns = "192.168.1.1, 1.1.1.1", .mac_mode = "permanent"
+        };
+        snprintf(state.ip, sizeof(state.ip), "%s", wifi_detail.ip);
         return 0;
     }
 
@@ -2788,6 +3153,9 @@ int hw_init(bool smoke, hw_key_cb_t callback)
 
     discover_inputs();
     atomic_store(&stopping, false);
+    led_requested = true;
+    if(pthread_create(&led_worker, NULL, led_main, NULL) != 0) return -1;
+    led_worker_started = true;
     jobs = JOB_STATS | JOB_AUDIO;
     hw_presenter_set_active(false);
     if(pthread_create(&worker, NULL, worker_main, NULL) != 0) return -1;
@@ -3062,7 +3430,7 @@ void hw_refresh(void)
 
 bool hw_set_brightness(int percent)
 {
-    percent = clamp_i(percent, 5, 100);
+    percent = clamp_i(percent, 1, 100);
     hw_ui_prefs_t prefs;
     hw_ui_prefs_get(&prefs);
     prefs.brightness = percent;
@@ -3090,15 +3458,10 @@ bool hw_screen_sleep(bool sleep_now)
     if(sleep_now) memset(&wake_taps, 0, sizeof(wake_taps));
     state.asleep = sleeping;
     state.revision++;
-    bool rec = state.dsp.recording;
-    bool btm = state.bt_mic.running;
+    led_requested = true;
+    pthread_cond_signal(&led_condition);
     pthread_mutex_unlock(&mutex);
-    if(sleep_now && !rec && !btm) {
-        hw_led_state("sleep"); /* ALL LEDs 100% OFF on sleep */
-    } else if(!sleep_now) {
-        hw_touch_activity();
-        if(!rec && !btm) hw_led_state("idle");
-    }
+    if(!sleep_now) hw_touch_activity();
     return ok;
 }
 
@@ -3214,7 +3577,11 @@ void hw_wifi_set_enabled(bool enabled)
 {
     pthread_mutex_lock(&mutex);
     desired_wifi_en = enabled;
-    if(smoke_mode) { state.wifi_enabled = enabled; state.wifi = enabled; }
+    if(smoke_mode) {
+        state.wifi_enabled = enabled;
+        state.wifi = enabled && state.wifi_ssid[0];
+        wifi_detail.connected = state.wifi;
+    }
     state.revision++;
     pthread_mutex_unlock(&mutex);
     schedule(JOB_WIFI_TOG);
@@ -3695,10 +4062,12 @@ void hw_shutdown(void)
     pthread_mutex_lock(&mutex);
     pthread_cond_signal(&condition);
     pthread_cond_signal(&volume_condition);
+    pthread_cond_signal(&led_condition);
     pthread_mutex_unlock(&mutex);
     if(rec_worker_started) { pthread_join(rec_worker, NULL); rec_worker_started = false; }
     if(worker_started) { pthread_join(worker, NULL); worker_started = false; }
     if(volume_worker_started) { pthread_join(volume_worker, NULL); volume_worker_started = false; }
+    if(led_worker_started) { pthread_join(led_worker, NULL); led_worker_started = false; }
     if(vibrator_fd >= 0) {
         if(effect_id >= 0) {
             struct input_event ev;

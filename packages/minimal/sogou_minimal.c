@@ -1,8 +1,11 @@
 /* Sogou E1 minimal-mode init and raw PCM recorder. SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <inttypes.h>
 #include <linux/fb.h>
 #include <linux/i2c-dev.h>
@@ -24,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sound/asound.h>
+#include "pixel_cjk.h"
 
 enum { WIDTH = 320, HEIGHT = 320, RATE = 48000, CHANNELS = 8, FRAME = CHANNELS * 3,
        MAX_PERIOD = 2400, WAV_HEADER = 44, MAX_KEYS = 8 };
@@ -32,11 +36,34 @@ enum { SCREEN_MS = 3000, IDLE_MS = 5000, DOUBLE_MS = 400, HOLD_MS = 1500,
 #define NEVER UINT64_MAX
 #define DATA "/data"
 #define RECORDINGS DATA "/recordings"
+#ifndef LED
 #define LED "/sys/class/leds/key_led"
+#endif
+#ifndef SYS_ROOT
+#define SYS_ROOT "/sys"
+#endif
+#ifndef DEV_ROOT
+#define DEV_ROOT "/dev"
+#endif
+#ifndef FW_ENV_CONFIG
+#define FW_ENV_CONFIG "/tmp/fw_env.config"
+#endif
+#ifndef FW_SETENV
+#define FW_SETENV "/usr/bin/fw_setenv"
+#endif
+#define KEY_LED_PAUSE_PATTERN "255 120 255 0 0 120 0 0 255 120 255 0 0 650 0 0\n"
 #define PCM "/dev/snd/pcmC1D0c" /* hw:1,0 capture */
 
 typedef enum { IDLE, RECORDING, PAUSED } State;
 typedef enum { NOTHING, PLAY, MARK, STOP, SUSPEND, NORMAL, POWER_OFF } Action;
+typedef enum {
+    LED_UNKNOWN = -1,
+    LED_OFF = 0,
+    LED_REC = 1,
+    LED_PAUSE_PAT = 2,
+    LED_PAUSE_SW_ON = 3,
+    LED_PAUSE_SW_OFF = 4,
+} LedMode;
 
 typedef struct {
     uint64_t screen_end, idle_end, power_down, last_short, ignore_until;
@@ -71,8 +98,10 @@ typedef struct {
     Capture pcm;
     Display fb;
     State state;
-    int keys[MAX_KEYS], nkeys, rumble, effect, led;
-    bool data_mounted, dirty, codec_ready, error;
+    int keys[MAX_KEYS], nkeys, rumble, effect;
+    LedMode led_mode;
+    bool led_pattern_failed;
+    bool data_mounted, dirty, codec_ready, error, saved;
     uint64_t pause_at, draw_at, info_at;
     unsigned peak;
     int battery;
@@ -181,6 +210,9 @@ static void peripherals_off(void)
     optional_sys("/sys/bus/platform/drivers/dw-apb-uart/unbind", "ff0e0000.serial");
     optional_sys("/sys/bus/platform/drivers/dwc2/unbind", "ff400000.usb");
     optional_sys("/sys/bus/i2c/drivers/st1232_ts/unbind", "2-0055");
+    optional_sys("/sys/class/leds/red/trigger", "none\n");
+    optional_sys("/sys/class/leds/green/trigger", "none\n");
+    optional_sys("/sys/class/leds/blue/trigger", "none\n");
     optional_sys("/sys/class/leds/red/brightness", "0\n");
     optional_sys("/sys/class/leds/green/brightness", "0\n");
     optional_sys("/sys/class/leds/blue/brightness", "0\n");
@@ -191,34 +223,98 @@ static void peripherals_off(void)
     optional_sys("/sys/power/mem_sleep", "deep\n");
 }
 
+static bool mmc_part_device(const char *sys, const char *dev, const char *partname,
+                            char *source, size_t size)
+{
+    char pattern[512];
+    snprintf(pattern, sizeof pattern, "%s/block/mmcblk*/mmcblk*p*/uevent", sys);
+    glob_t partitions = {0};
+    bool found = false;
+    if (glob(pattern, 0, NULL, &partitions) == 0) {
+        for (size_t i = 0; i < partitions.gl_pathc && !found; ++i) {
+            FILE *fp = fopen(partitions.gl_pathv[i], "r");
+            if (!fp) continue;
+            char line[256], name[128] = "";
+            bool match = false;
+            while (fgets(line, sizeof line, fp)) {
+                if (!strncmp(line, "PARTNAME=", 9)) {
+                    line[strcspn(line, "\r\n")] = '\0';
+                    match = !strcmp(line + 9, partname);
+                }
+                if (!strncmp(line, "DEVNAME=", 8))
+                    sscanf(line + 8, "%127s", name);
+            }
+            fclose(fp);
+            if (match && name[0]) {
+                snprintf(source, size, "%s/%s", dev, name);
+                found = true;
+            }
+        }
+    }
+    globfree(&partitions);
+    return found;
+}
+
+static bool data_device(const char *sys, const char *dev, char *source, size_t size)
+{
+    snprintf(source, size, "%s/disk/by-partlabel/data", dev);
+    if (access(source, F_OK) == 0) return true;
+    return mmc_part_device(sys, dev, "data", source, size);
+}
+
+static const char *find_mmc_part(const char *partname)
+{
+    static char source[512];
+    if (mmc_part_device(SYS_ROOT, DEV_ROOT, partname, source, sizeof source))
+        return source;
+    if (!strcmp(partname, "uboot_env")) {
+        for (unsigned i = 0; i < 2; ++i) {
+            snprintf(source, sizeof source, DEV_ROOT "/mmcblk%up4", i);
+            if (access(source, F_OK) == 0) return source;
+        }
+    }
+    return NULL;
+}
+
+static bool mount_data(void)
+{
+    uint64_t deadline = ms_now() + 2000;
+    for (;;) {
+        char source[512];
+        if (data_device("/sys", "/dev", source, sizeof source)) {
+            if (mount(source, DATA, "ext4", MS_NOATIME | MS_NODEV | MS_NOSUID, NULL) == 0)
+                return true;
+            if (errno != ENOENT && errno != ENXIO && errno != ENODEV) return false;
+        } else {
+            const char *fallback[] = {"/dev/mmcblk0p12", "/dev/mmcblk1p12", "/dev/mmcblk2p12"};
+            for (size_t i = 0; i < sizeof fallback / sizeof fallback[0]; ++i)
+                if (mount(fallback[i], DATA, "ext4", MS_NOATIME | MS_NODEV | MS_NOSUID, NULL) == 0)
+                    return true;
+        }
+        if (ms_now() >= deadline) return false;
+        nap_ms(50);
+    }
+}
+
 static void mount_init(App *a)
 {
     const struct { const char *path, *type; } mounts[] = {
         {"/proc", "proc"}, {"/sys", "sysfs"}, {"/dev", "devtmpfs"}, {"/run", "tmpfs"},
+        {"/tmp", "tmpfs"},
     };
     for (size_t i = 0; i < sizeof mounts / sizeof mounts[0]; ++i) {
         if (mkdir(mounts[i].path, 0755) < 0 && errno != EEXIST) perror(mounts[i].path);
         if (mount(mounts[i].type, mounts[i].path, mounts[i].type, MS_NOSUID, NULL) < 0 &&
             errno != EBUSY) perror(mounts[i].path);
     }
+    if (chmod("/tmp", 01777) < 0) perror("/tmp permissions");
     /* Debian's /var/lock points here; fw_setenv uses its environment lock. */
     if (mkdir("/run/lock", 0755) < 0 && errno != EEXIST) perror("/run/lock");
     if (mkdir(DATA, 0755) < 0 && errno != EEXIST) {
         perror(DATA);
         return;
     }
-    uint64_t deadline = ms_now() + 2000;
-    for (;;) {
-        const char *source = access("/dev/disk/by-partlabel/data", F_OK) == 0
-                           ? "/dev/disk/by-partlabel/data" : "/dev/mmcblk0p12";
-        if (mount(source, DATA, "ext4", MS_NOATIME | MS_NODEV | MS_NOSUID, NULL) == 0) {
-            a->data_mounted = true;
-            break;
-        }
-        if (errno != ENOENT && errno != ENXIO && errno != ENODEV) break;
-        if (ms_now() >= deadline) break;
-        nap_ms(50);
-    }
+    a->data_mounted = mount_data();
     if (!a->data_mounted) {
         perror("mount " DATA);
         return;
@@ -536,29 +632,23 @@ static void controls_resume(Controls *c, uint64_t now)
 
 typedef uint32_t Canvas[HEIGHT][WIDTH];
 static Canvas pixels;
-enum { BLUE = 0xa8c7fa, WHITE = 0xe3e2e6, MUTED = 0x8e9199, RED = 0xffb4ab };
-
-/* Five columns by seven rows, one bit per pixel. Unsupported glyphs are blank. */
-static const unsigned char glyph[128][7] = {
-    ['0'] = {14,17,19,21,25,17,14}, ['1'] = {4,12,4,4,4,4,14},
-    ['2'] = {14,17,1,2,4,8,31},     ['3'] = {30,1,1,14,1,1,30},
-    ['4'] = {2,6,10,18,31,2,2},     ['5'] = {31,16,16,30,1,1,30},
-    ['6'] = {14,16,16,30,17,17,14}, ['7'] = {31,1,2,4,8,8,8},
-    ['8'] = {14,17,17,14,17,17,14}, ['9'] = {14,17,17,15,1,1,14},
-    ['A'] = {14,17,17,31,17,17,17}, ['B'] = {30,17,17,30,17,17,30},
-    ['C'] = {14,17,16,16,16,17,14}, ['D'] = {30,17,17,17,17,17,30},
-    ['E'] = {31,16,16,30,16,16,31}, ['F'] = {31,16,16,30,16,16,16},
-    ['G'] = {14,17,16,23,17,17,15}, ['H'] = {17,17,17,31,17,17,17},
-    ['I'] = {14,4,4,4,4,4,14},     ['K'] = {17,18,20,24,20,18,17},
-    ['L'] = {16,16,16,16,16,16,31}, ['M'] = {17,27,21,21,17,17,17},
-    ['N'] = {17,25,21,19,17,17,17}, ['O'] = {14,17,17,17,17,17,14},
-    ['P'] = {30,17,17,30,16,16,16}, ['R'] = {30,17,17,30,20,18,17},
-    ['S'] = {15,16,16,14,1,1,30},   ['T'] = {31,4,4,4,4,4,4},
-    ['U'] = {17,17,17,17,17,17,14}, ['V'] = {17,17,17,17,17,10,4},
-    ['W'] = {17,17,17,21,21,21,10}, ['Y'] = {17,17,10,4,4,4,4},
-    ['%'] = {25,25,2,4,8,19,19},   [':'] = {0,4,4,0,4,4,0},
-    ['.'] = {0,0,0,0,0,6,6},       ['-'] = {0,0,0,31,0,0,0},
-    ['+'] = {0,4,4,31,4,4,0},
+enum {
+    COL_BG          = 0x000000,
+    COL_WHITE       = 0xf2f4f8,
+    COL_SILVER      = 0x94a0b2,
+    COL_HINT        = 0x687385,
+    COL_DIM         = 0x464e5c,
+    COL_RULE        = 0x242a34,
+    COL_TRACK       = 0x1a2029,
+    COL_TRACK_DOT   = 0x2a3342,
+    COL_CYAN        = 0x60a5fa,
+    COL_CYAN_BG     = 0x0d1b2d,
+    COL_RED         = 0xff3b30,
+    COL_RED_BG      = 0x2f0b0a,
+    COL_AMBER       = 0xffb020,
+    COL_AMBER_BG    = 0x2f2006,
+    COL_GREEN       = 0x34d399,
+    COL_GREEN_BG    = 0x092b20,
 };
 
 static void rect(int x, int y, int w, int h, uint32_t color)
@@ -568,67 +658,342 @@ static void rect(int x, int y, int w, int h, uint32_t color)
             if (i >= 0 && j >= 0) pixels[j][i] = color;
 }
 
-static int text_width(const char *text, int scale)
+static void chamfer_box(int x, int y, int w, int h, uint32_t fill, uint32_t border)
 {
-    return ((int)strlen(text) * 6 - 1) * scale;
+    if (w < 4 || h < 4) return;
+    rect(x + 1, y + 1, w - 2, h - 2, fill);
+    rect(x + 1, y, w - 2, 1, border);
+    rect(x + 1, y + h - 1, w - 2, 1, border);
+    rect(x, y + 1, 1, h - 2, border);
+    rect(x + w - 1, y + 1, 1, h - 2, border);
 }
 
-static void text_at(int x, int y, int scale, const char *text, uint32_t color)
+static void dashed_rule(int x, int y, int w, uint32_t color)
 {
-    for (; *text; ++text, x += 6 * scale) {
-        const unsigned char *g = glyph[(unsigned char)*text & 127u];
-        for (int j = 0; j < 7; ++j)
-            for (int i = 0; i < 5; ++i)
-                if ((g[j] >> (4 - i)) & 1) rect(x + i * scale, y + j * scale, scale, scale, color);
+    for (int i = 0; i < w; i += 4)
+        rect(x + i, y, (i + 2 <= w) ? 2 : (w - i), 1, color);
+}
+
+static uint32_t utf8_next(const char **s)
+{
+    const unsigned char *p = (const unsigned char *)*s;
+    if (!*p) return 0;
+    if (*p < 0x80) { *s += 1; return *p; }
+    if ((*p & 0xe0) == 0xc0 && p[1]) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x1f) << 6) | (uint32_t)(p[1] & 0x3f);
+        *s += 2;
+        return cp;
+    }
+    if ((*p & 0xf0) == 0xe0 && p[1] && p[2]) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x0f) << 12) |
+                      ((uint32_t)(p[1] & 0x3f) << 6) | (uint32_t)(p[2] & 0x3f);
+        *s += 3;
+        return cp;
+    }
+    if ((*p & 0xf8) == 0xf0 && p[1] && p[2] && p[3]) {
+        uint32_t cp = ((uint32_t)(p[0] & 0x07) << 18) |
+                      ((uint32_t)(p[1] & 0x3f) << 12) |
+                      ((uint32_t)(p[2] & 0x3f) << 6) | (uint32_t)(p[3] & 0x3f);
+        *s += 4;
+        return cp;
+    }
+    *s += 1;
+    return '?';
+}
+
+static const PixelAscii16 *find_ascii_glyph(uint8_t ch)
+{
+    size_t lo = 0, hi = PIXEL_ASCII_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (PIXEL_ASCII_GLYPHS[mid].ch == ch) return &PIXEL_ASCII_GLYPHS[mid];
+        if (PIXEL_ASCII_GLYPHS[mid].ch < ch) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+static const PixelGlyph16 *find_cjk_glyph(uint32_t cp)
+{
+    size_t lo = 0, hi = PIXEL_CJK_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (PIXEL_CJK_GLYPHS[mid].cp == cp) return &PIXEL_CJK_GLYPHS[mid];
+        if (PIXEL_CJK_GLYPHS[mid].cp < cp) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+static int glyph_advance_utf8(uint32_t cp, int scale)
+{
+    if (cp < 0x80) {
+        const PixelAscii16 *a = find_ascii_glyph((uint8_t)cp);
+        return (a ? (int)a->width : 8) * scale;
+    }
+    if (cp == 0x00b7) return 8 * scale; /* centered middle dot */
+    return 16 * scale;
+}
+
+static int measure_text_utf8(const char *text, int scale)
+{
+    int w = 0;
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        w += glyph_advance_utf8(cp, scale);
+    }
+    return w;
+}
+
+static void draw_text_utf8(int x, int y, const char *text, int scale, uint32_t color)
+{
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (cp < 0x80) {
+            const PixelAscii16 *a = find_ascii_glyph((uint8_t)cp);
+            if (a) {
+                for (int r = 0; r < 16; ++r) {
+                    uint8_t bits = a->rows[r];
+                    if (!bits) continue;
+                    for (int c = 0; c < 8; ++c)
+                        if ((bits >> (7 - c)) & 1)
+                            rect(x + c * scale, y + r * scale, scale, scale, color);
+                }
+            }
+        } else {
+            const PixelGlyph16 *g = find_cjk_glyph(cp);
+            if (g) {
+                for (int r = 0; r < 16; ++r) {
+                    uint16_t bits = g->rows[r];
+                    if (!bits) continue;
+                    for (int c = 0; c < 16; ++c)
+                        if ((bits >> (15 - c)) & 1)
+                            rect(x + c * scale, y + r * scale, scale, scale, color);
+                }
+            }
+        }
+        x += glyph_advance_utf8(cp, scale);
     }
 }
 
-static void center(int y, int scale, const char *text, uint32_t color)
+static void draw_text_utf8_center(int y, const char *text, int scale, uint32_t color)
 {
-    text_at((WIDTH - text_width(text, scale)) / 2, y, scale, text, color);
+    draw_text_utf8((WIDTH - measure_text_utf8(text, scale)) / 2, y, text, scale, color);
+}
+
+static void draw_battery_icon(int x, int y, int pct)
+{
+    /* 22x12 pixel battery body + 2x6 terminal nub (total 24x12). */
+    chamfer_box(x, y, 22, 12, COL_BG, COL_SILVER);
+    rect(x + 22, y + 3, 2, 6, COL_SILVER);
+    if (pct < 0) {
+        rect(x + 6, y + 5, 10, 2, COL_DIM);
+        return;
+    }
+    int clamped = pct > 100 ? 100 : pct;
+    int fill_w = (clamped * 16 + 50) / 100;
+    if (clamped > 0 && fill_w < 2) fill_w = 2;
+    uint32_t col = clamped < 15 ? COL_RED : clamped < 25 ? COL_AMBER : COL_GREEN;
+    rect(x + 3, y + 3, fill_w, 6, col);
+}
+
+static void draw_header(const App *a)
+{
+    /* Mini 3-bar pixel emblem + "极简模式" on left; "97%" + battery icon on right. */
+    rect(20, 24, 2, 6, COL_CYAN);
+    rect(24, 20, 2, 10, COL_WHITE);
+    rect(28, 22, 2, 8, COL_CYAN);
+    draw_text_utf8(36, 17, "极简模式", 1, COL_WHITE);
+
+    char bat[16];
+    if (a->battery >= 0) snprintf(bat, sizeof bat, "%d%%", a->battery);
+    else snprintf(bat, sizeof bat, "--%%");
+    int bat_w = measure_text_utf8(bat, 1);
+    draw_battery_icon(276, 19, a->battery);
+    draw_text_utf8(270 - bat_w, 17, bat, 1, COL_WHITE);
+
+    dashed_rule(20, 44, 280, COL_RULE);
+}
+
+static void draw_badge_icon(int x, int y, int kind, uint32_t color)
+{
+    if (kind == 1) { /* recording chamfered dot 8x8 */
+        rect(x + 1, y, 6, 8, color);
+        rect(x, y + 1, 8, 6, color);
+    } else if (kind == 2) { /* pause twin bars 8x10 */
+        rect(x, y - 1, 3, 10, color);
+        rect(x + 5, y - 1, 3, 10, color);
+    } else if (kind == 3) { /* saved pixel checkmark 9x8 */
+        rect(x, y + 4, 2, 2, color);
+        rect(x + 2, y + 6, 2, 2, color);
+        rect(x + 4, y + 4, 2, 2, color);
+        rect(x + 6, y + 2, 2, 2, color);
+        rect(x + 8, y, 2, 2, color);
+    } else if (kind == 4) { /* error exclamation */
+        rect(x + 3, y - 1, 2, 6, color);
+        rect(x + 3, y + 7, 2, 2, color);
+    } else { /* standby crisp hollow square 8x8 */
+        chamfer_box(x, y, 8, 8, COL_BG, color);
+        rect(x + 3, y + 3, 2, 2, color);
+    }
+}
+
+static void draw_status_badge(const App *a)
+{
+    const char *label = "待机";
+    uint32_t fill = COL_CYAN_BG, border = COL_DIM, icon_col = COL_CYAN, text_col = COL_WHITE;
+    int icon_kind = 0;
+
+    if (a->error) {
+        label = "录音异常";
+        fill = COL_RED_BG; border = COL_RED; icon_col = COL_RED; text_col = COL_RED;
+        icon_kind = 4;
+    } else if (a->state == RECORDING) {
+        label = "录音中";
+        fill = COL_RED_BG; border = COL_RED; icon_col = COL_RED; text_col = COL_WHITE;
+        icon_kind = 1;
+    } else if (a->state == PAUSED) {
+        label = "已暂停";
+        fill = COL_AMBER_BG; border = COL_AMBER; icon_col = COL_AMBER; text_col = COL_WHITE;
+        icon_kind = 2;
+    } else if (a->saved) {
+        label = "已保存";
+        fill = COL_GREEN_BG; border = COL_GREEN; icon_col = COL_GREEN; text_col = COL_WHITE;
+        icon_kind = 3;
+    }
+
+    int text_w = measure_text_utf8(label, 1);
+    int icon_w = (icon_kind == 3) ? 10 : 8;
+    int gap = 8;
+    int pad_x = 16;
+    int box_w = pad_x * 2 + icon_w + gap + text_w;
+    int box_x = (WIDTH - box_w) / 2;
+    int box_y = 60;
+    int box_h = 30;
+
+    chamfer_box(box_x, box_y, box_w, box_h, fill, border);
+    draw_badge_icon(box_x + pad_x, box_y + 11, icon_kind, icon_col);
+    draw_text_utf8(box_x + pad_x + icon_w + gap, box_y + 7, label, 1, text_col);
+}
+
+static void draw_timer(int y, const char *text, uint32_t digit_col, uint32_t colon_col)
+{
+    enum { SCALE = 4, DIGIT_W = 8 * SCALE, COLON_W = 4 * SCALE, GAP = 5 };
+    int total_w = 0;
+    for (const char *p = text; *p; ++p) {
+        if (p != text) total_w += GAP;
+        total_w += (*p == ':') ? COLON_W : DIGIT_W;
+    }
+    int x = (WIDTH - total_w) / 2;
+    for (const char *p = text; *p; ++p) {
+        if (p != text) x += GAP;
+        int idx = (*p >= '0' && *p <= '9') ? (*p - '0') : (*p == ':' ? 10 : -1);
+        if (idx < 0) continue;
+        int cw = (*p == ':') ? COLON_W : DIGIT_W;
+        uint32_t col = (*p == ':') ? colon_col : digit_col;
+        int col_off = (*p == ':') ? 2 : 0;
+        int col_end = (*p == ':') ? 6 : 8;
+        for (int r = 0; r < 14; ++r) {
+            uint8_t bits = PIXEL_TIMER_GLYPHS[idx][r];
+            if (!bits) continue;
+            for (int c = col_off; c < col_end; ++c)
+                if ((bits >> (7 - c)) & 1)
+                    rect(x + (c - col_off) * SCALE, y + r * SCALE, SCALE, SCALE, col);
+        }
+        x += cw;
+    }
+}
+
+static unsigned vu_segments(unsigned peak)
+{
+    /* 20*log10(peak/32768), -56..0 dBFS in 2 dB steps. Integer thresholds
+     * keep the PID1 recorder libc-only; recorded PCM is never amplified. */
+    static const unsigned thresholds[] = {
+        52, 65, 82, 104, 130, 164, 207, 260, 328, 413, 519, 654, 823, 1036,
+        1305, 1642, 2068, 2603, 3277, 4125, 5193, 6538, 8231, 10362,
+        13045, 16423, 20675, 26029,
+    };
+    unsigned filled = 0;
+    while (filled < sizeof thresholds / sizeof thresholds[0] &&
+           peak >= thresholds[filled]) ++filled;
+    return filled;
+}
+
+static void draw_vu_meter(int y, unsigned peak, bool active)
+{
+    enum { SEGS = 28, SEG_W = 7, SEG_H = 14, GAP = 3 };
+    int total_w = SEGS * SEG_W + (SEGS - 1) * GAP;
+    int x0 = (WIDTH - total_w) / 2;
+    unsigned filled = active ? vu_segments(peak) : 0;
+    for (unsigned i = 0; i < SEGS; ++i) {
+        int sx = x0 + (int)i * (SEG_W + GAP);
+        if (i < filled) {
+            uint32_t col = i < 18 ? COL_GREEN : i < 24 ? COL_AMBER : COL_RED;
+            rect(sx, y, SEG_W, SEG_H, col);
+        } else {
+            rect(sx, y, SEG_W, SEG_H, COL_TRACK);
+            rect(sx + 2, y + 6, 3, 2, COL_TRACK_DOT);
+        }
+    }
 }
 
 static void draw_status(const App *a)
 {
     memset(pixels, 0, sizeof pixels);
+    draw_header(a);
+
     if (a->control.menu) {
-        center(100, 2, "VOL+ : NORMAL OS", BLUE);
-        center(146, 2, "VOL- : POWER OFF", RED);
-        center(208, 2, "POWER : CANCEL", MUTED);
+        draw_text_utf8_center(68, "退出极简模式", 1, COL_WHITE);
+
+        chamfer_box(24, 104, 272, 48, COL_CYAN_BG, COL_CYAN);
+        draw_text_utf8(72, 120, "[音量+]", 1, COL_CYAN);
+        draw_text_utf8(146, 120, "返回完整系统", 1, COL_WHITE);
+
+        chamfer_box(24, 168, 272, 48, COL_RED_BG, COL_RED);
+        draw_text_utf8(72, 184, "[音量-]", 1, COL_RED);
+        draw_text_utf8(146, 184, "安全保存关机", 1, COL_WHITE);
+
+        dashed_rule(20, 252, 280, COL_RULE);
+        draw_text_utf8_center(274, "短按电源键 返回", 1, COL_SILVER);
         return;
     }
-    char line[32];
-    if (a->battery >= 0) snprintf(line, sizeof line, "BAT %d%%", a->battery);
-    else snprintf(line, sizeof line, "BAT --%%");
-    text_at(20, 24, 2, line, WHITE);
-    if (a->storage != NEVER)
-        snprintf(line, sizeof line, "FREE %" PRIu64 ".%" PRIu64 "G", a->storage / 10, a->storage % 10);
-    else snprintf(line, sizeof line, "FREE --G");
-    text_at(WIDTH - 20 - text_width(line, 2), 24, 2, line, WHITE);
 
-    const char *label = a->error ? "ERROR" : a->state == RECORDING ? "REC" :
-                        a->state == PAUSED ? "PAUSE" : "IDLE";
-    center(76, 2, label, BLUE);
-    if (a->state == RECORDING && !a->error) {
-        rect(131, 80, 6, 6, RED);
-        rect(130, 81, 8, 4, RED);
-    }
+    draw_status_badge(a);
+
+    char line[48];
     unsigned sec = (unsigned)(elapsed_ms(&a->rec) / 1000);
     snprintf(line, sizeof line, "%02u:%02u:%02u", sec / 3600, sec / 60 % 60, sec % 60);
-    center(116, 5, line, WHITE);
+    uint32_t colon_col = a->state == RECORDING ? COL_RED :
+                         a->state == PAUSED ? COL_AMBER :
+                         a->saved ? COL_GREEN : COL_DIM;
+    draw_timer(110, line, COL_WHITE, colon_col);
 
-    unsigned filled = a->state == RECORDING ? a->peak * 260u / 32768u : 0;
-    for (int y = 0; y < 14; ++y)
-        for (int x = 0; x < 260; ++x) {
-            int dx = x < 7 ? 6 - x : x >= 253 ? x - 253 : 0;
-            int dy = y < 7 ? 6 - y : y - 7;
-            if (dx * dx + dy * dy <= 42)
-                pixels[224 + y][30 + x] = (unsigned)x < filled ? BLUE : MUTED;
-        }
-    snprintf(line, sizeof line, "MARKS %u", a->rec.count);
-    text_at(20, 258, 2, line, MUTED);
-    const char *format = "8CH 48K RAW";
-    text_at(WIDTH - 20 - text_width(format, 2), 258, 2, format, MUTED);
+    draw_vu_meter(186, a->peak, a->state == RECORDING);
+
+    /* Remaining recording hours (8ch 48kHz 24-bit WAV = 4.1472 GB/h) + marks / format. */
+    draw_text_utf8(20, 214, "剩 ", 1, COL_SILVER);
+    int rem_x = 20 + measure_text_utf8("剩 ", 1);
+    if (a->storage != NEVER) {
+        uint64_t tenths_h = a->storage * 1000ULL / 4147ULL;
+        snprintf(line, sizeof line, "%" PRIu64 ".%" PRIu64 "h", tenths_h / 10, tenths_h % 10);
+        draw_text_utf8(rem_x, 214, line, 1, COL_WHITE);
+    } else {
+        draw_text_utf8(rem_x, 214, "--h", 1, COL_DIM);
+    }
+
+    if (a->rec.count > 0) {
+        snprintf(line, sizeof line, "标记 %u", a->rec.count);
+        draw_text_utf8(300 - measure_text_utf8(line, 1), 214, line, 1, COL_AMBER);
+    } else {
+        const char *spec = "8通道 48k";
+        draw_text_utf8(300 - measure_text_utf8(spec, 1), 214, spec, 1, COL_SILVER);
+    }
+
+    dashed_rule(20, 248, 280, COL_RULE);
+    draw_text_utf8_center(264, "录音键 开始/暂停 · 停止键 保存", 1, COL_SILVER);
+    draw_text_utf8_center(288, "长按电源 退出极简 · 双击休眠", 1, COL_HINT);
 }
 
 static void backlight_find(Display *fb)
@@ -723,8 +1088,9 @@ static void fb_copy(const Display *fb)
 static void display_power(Display *fb, bool on)
 {
     if (!on && fb->backlight[0]) optional_sys(fb->backlight, "0\n");
-    if (fb->fd >= 0 && ioctl(fb->fd, FBIOBLANK, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN) < 0)
-        perror(on ? "fb0 unblank" : "fb0 powerdown");
+    /* MCU-8080 VOP must keep running: FBIOBLANK powerdown hangs recording. */
+    if (on) fb_copy(fb);
+    else if (fb->map) memset(fb->map, 0, fb->size);
     if (on && fb->backlight[0]) {
         char brightness[16];
         snprintf(brightness, sizeof brightness, "%d\n", fb->brightness);
@@ -733,10 +1099,34 @@ static void display_power(Display *fb, bool on)
     fb->lit = on;
 }
 
+static void set_led_off(App *a)
+{
+    if (a->led_mode == LED_OFF) return;
+    bool ok = write_sys(LED "/trigger", "none\n");
+    ok = write_sys(LED "/brightness", "0\n") && ok;
+    a->led_mode = ok ? LED_OFF : LED_UNKNOWN;
+}
+
+static void set_led_recording(App *a, bool force)
+{
+    if (!force && a->led_mode == LED_REC) return;
+    bool ok = write_sys(LED "/trigger", "none\n");
+    int max = read_int(LED "/max_brightness", 255);
+    char brightness[16];
+    snprintf(brightness, sizeof brightness, "%d\n", max);
+    ok = write_sys(LED "/brightness", brightness) && ok;
+    /* A failed/deferred sysfs write must be retried, not cached as ON. */
+    a->led_mode = ok ? LED_REC : LED_UNKNOWN;
+}
+
 static void update_screen(App *a, uint64_t now)
 {
     if (!a->control.screen) {
-        if (a->fb.lit) display_power(&a->fb, false);
+        if (a->fb.lit) {
+            display_power(&a->fb, false);
+            /* Keep bottom red recording LED solid ON when screen auto-blanks during recording. */
+            if (a->state == RECORDING) set_led_recording(a, true);
+        }
         a->peak = 0;
         return;
     }
@@ -831,22 +1221,59 @@ static void haptic(const App *a)
 
 static int led_state(const App *a, uint64_t now, uint64_t *deadline)
 {
-    if (now < a->control.ignore_until) return 0;
-    if (a->state == RECORDING) return 32; /* solid low-duty PWM, max_brightness=255 */
+    /* Recording indication is strictly independent of screen blanking/wake filtering. */
+    if (a->state == RECORDING) return 255; /* solid bright red on key_led */
     if (a->state == IDLE) return 0;
     unsigned phase = (unsigned)((now - a->pause_at) % 1010);
     unsigned next = phase < 120 ? 120 : phase < 240 ? 240 : phase < 360 ? 360 : 1010;
     *deadline = now + next - phase;
-    return next == 120 || next == 360 ? 32 : 0;
+    return next == 120 || next == 360 ? 255 : 0;
 }
 
-static void set_led(App *a, int value)
+static bool set_led_pause_pattern(App *a)
 {
-    if (a->led == value) return;
-    char val[16];
-    snprintf(val, sizeof val, "%d\n", value);
-    optional_sys(LED "/brightness", val);
-    a->led = value;
+    if (a->led_mode == LED_PAUSE_PAT) return true;
+    optional_sys(LED "/trigger", "none\n");
+    optional_sys(LED "/brightness", "0\n");
+    if (!write_sys(LED "/trigger", "pattern\n")) return false;
+    optional_sys(LED "/repeat", "-1\n");
+    const char *pat_path = access(LED "/hw_pattern", W_OK) == 0
+                         ? LED "/hw_pattern" : LED "/pattern";
+    if (!write_sys(pat_path, KEY_LED_PAUSE_PATTERN)) {
+        optional_sys(LED "/trigger", "none\n");
+        return false;
+    }
+    a->led_mode = LED_PAUSE_PAT;
+    return true;
+}
+
+static void sync_led(App *a, uint64_t now, uint64_t *deadline)
+{
+    if (a->state == RECORDING) {
+        set_led_recording(a, false);
+        if (a->led_mode == LED_UNKNOWN && now + 100 < *deadline)
+            *deadline = now + 100;
+        return;
+    }
+    if (a->state == IDLE) {
+        set_led_off(a);
+        if (a->led_mode == LED_UNKNOWN && now + 100 < *deadline)
+            *deadline = now + 100;
+        return;
+    }
+    /* PAUSED: prefer kernel pattern trigger (zero CPU wakeups), fallback to software double-blink. */
+    if (!a->led_pattern_failed) {
+        if (set_led_pause_pattern(a)) return;
+        a->led_pattern_failed = true;
+    }
+    int val = led_state(a, now, deadline);
+    LedMode want = val ? LED_PAUSE_SW_ON : LED_PAUSE_SW_OFF;
+    if (a->led_mode != want) {
+        if (a->led_mode != LED_PAUSE_SW_ON && a->led_mode != LED_PAUSE_SW_OFF)
+            optional_sys(LED "/trigger", "none\n");
+        a->led_mode = write_sys(LED "/brightness", val ? "255\n" : "0\n")
+                    ? want : LED_UNKNOWN;
+    }
 }
 
 static void stop_recording(App *a)
@@ -885,24 +1312,38 @@ static bool capture_start(App *a)
 static void suspend_now(App *a)
 {
 #ifdef SOGOU_HOST_TEST
-    if (a->simulated) { ++a->suspends; return; }
+    if (a->simulated) { a->led_mode = LED_OFF; ++a->suspends; return; }
 #endif
     display_power(&a->fb, false);
-    set_led(a, 0);
+    /* Turn key_led off when entering deep suspend (only IDLE/PAUSED can suspend). */
+    set_led_off(a);
     sync();
     if (!write_sys("/sys/power/state", "mem\n")) perror("suspend mem");
     uint64_t now = ms_now();
     controls_resume(&a->control, now);
+    if (a->state == IDLE) a->saved = false;
     a->pause_at = now + WAKE_FILTER_MS;
     a->peak = 0;
 }
 
 static bool select_normal(void)
 {
+    const char *device = find_mmc_part("uboot_env");
+    if (!device) {
+        fputs("Unable to find uboot_env partition\n", stderr);
+        return false;
+    }
+    FILE *config = fopen(FW_ENV_CONFIG, "w");
+    if (!config) { perror(FW_ENV_CONFIG); return false; }
+    bool ok = fprintf(config, "%s 0x0000 0x8000\n%s 0x8000 0x8000\n",
+                      device, device) > 0;
+    if (fclose(config) != 0) ok = false;
+    if (!ok) { perror(FW_ENV_CONFIG); return false; }
     pid_t child = fork();
     if (!child) {
-        execl("/usr/bin/fw_setenv", "fw_setenv", "sogou_mode", "normal", (char *)NULL);
-        perror("/usr/bin/fw_setenv");
+        execl(FW_SETENV, "fw_setenv", "-c", FW_ENV_CONFIG,
+              "sogou_mode", "normal", (char *)NULL);
+        perror(FW_SETENV);
         _exit(127);
     }
     if (child < 0) { perror("fork fw_setenv"); return false; }
@@ -917,7 +1358,9 @@ static bool select_normal(void)
 static bool shutdown_now(App *a, bool normal)
 {
     stop_recording(a);
-    if (normal && !select_normal()) return false;
+    if (normal && !select_normal())
+        fputs("Warning: fw_setenv failed; rebooting with U-Boot's consumed one-shot normal mode\n",
+              stderr);
     if (a->rec.dir >= 0) { close(a->rec.dir); a->rec.dir = -1; }
     sync();
     if (a->data_mounted) {
@@ -929,7 +1372,7 @@ static bool shutdown_now(App *a, bool normal)
         a->data_mounted = false;
     }
     display_power(&a->fb, false);
-    set_led(a, 0);
+    set_led_off(a);
     reboot(normal ? LINUX_REBOOT_CMD_RESTART : LINUX_REBOOT_CMD_POWER_OFF);
     perror("reboot");
     return false;
@@ -940,6 +1383,7 @@ static void apply_action(App *a, Action action, uint64_t now, time_t wall)
     switch (action) {
     case PLAY:
         a->error = false;
+        a->saved = false;
         if (a->state == RECORDING) {
             pcm_close(&a->pcm);
             a->state = PAUSED;
@@ -960,14 +1404,18 @@ static void apply_action(App *a, Action action, uint64_t now, time_t wall)
             a->error = true;
         }
         a->peak = 0;
+        screen_on(&a->control, now);
         break;
     case MARK:
         if (rec_mark(&a->rec)) { a->error = false; haptic(a); }
         else { perror("recording mark"); a->error = true; }
+        screen_on(&a->control, now);
         break;
     case STOP:
         a->error = false;
         stop_recording(a);
+        a->saved = !a->error;
+        screen_on(&a->control, now);
         break;
     case SUSPEND:
         suspend_now(a);
@@ -1016,7 +1464,7 @@ static _Noreturn void event_loop(App *a)
         if (menu != a->control.menu) a->dirty = true;
         if (action == SUSPEND) { suspend_now(a); continue; }
         update_screen(a, now);
-        set_led(a, led_state(a, now, &led_deadline));
+        sync_led(a, now, &led_deadline);
 
         struct pollfd fds[MAX_KEYS + 1];
         int count = a->nkeys;
@@ -1046,11 +1494,10 @@ int main(void)
 {
     if (getpid() != 1) { fputs("sogou-minimal must run as PID 1\n", stderr); return 2; }
     App a = {.rec = {.fd = -1, .dir = -1}, .pcm.fd = -1, .fb.fd = -1,
-             .rumble = -1, .led = -1};
+             .rumble = -1, .led_mode = LED_UNKNOWN};
     mount_init(&a);
     peripherals_off();
-    optional_sys(LED "/trigger", "none\n");
-    set_led(&a, 0);
+    set_led_off(&a);
     a.codec_ready = ac107_config();
     backlight_find(&a.fb);
     if (!fb_open(&a.fb)) perror("/dev/fb0");

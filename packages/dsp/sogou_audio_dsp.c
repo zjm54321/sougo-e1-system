@@ -38,6 +38,7 @@ __asm__(".symver remainder,remainder@GLIBC_2.17");
 #define NR_DELAY_FRAMES 2 /* Effective lookahead of the pinned Xiph RNNoise 0.2 model. */
 #define CEILING 0.891250938f /* -1 dBFS */
 #define FIR_N 127
+#define NR_FIR_N 63
 
 typedef enum { AUTO, VOICE, DIRECTIONAL, CONFERENCE, HIRES } Mode;
 typedef enum { SINGLE_VOICE, OUTDOOR_WIND, MULTI_VOICE, MUSIC_LIVE } Scene;
@@ -84,6 +85,8 @@ typedef struct {
     float fir[FIR_N], fir_history[FIR_N];
     float file_fir_history[2][FIR_N];
     unsigned file_fir_pos, file_decimate_phase;
+    float nr_fir[NR_FIR_N], nr_history[2][NR_FIR_N], nr_previous[2];
+    unsigned nr_pos[2];
     unsigned dry_slot, fir_pos, decimate_phase, candidate_count, marks;
     Scene scene, candidate;
     char *mark_json;
@@ -552,12 +555,21 @@ static int dsp_init(DSP *d, const Options *o)
         sum += d->fir[i];
     }
     for (unsigned i = 0; i < FIR_N; ++i) d->fir[i] /= sum;
+    /* 96 -> 48 kHz anti-alias filter: voice band passes, ultrasonic input
+     * cannot fold into RNNoise. History persists across every 10 ms frame. */
+    sum = 0;
+    for (unsigned i = 0; i < NR_FIR_N; ++i) {
+        double x = (double)i-(NR_FIR_N-1)/2;
+        double sinc = x == 0 ? 2*22000.0/96000 : sin(2*PI*22000*x/96000)/(PI*x);
+        d->nr_fir[i] = sinc*(0.42-0.5*cos(2*PI*i/(NR_FIR_N-1))+
+                            0.08*cos(4*PI*i/(NR_FIR_N-1)));
+        sum += d->nr_fir[i];
+    }
+    for (unsigned i = 0; i < NR_FIR_N; ++i) d->nr_fir[i] /= sum;
     for (unsigned c = 0; c < 2; ++c) {
         d->hp[c] = highpass(o->mode == HIRES ? 20 : o->mode == DIRECTIONAL ? 60 : 80, o->rate);
-        if (o->rate == 48000) {
-            d->rn[c] = rnnoise_create(NULL);
-            if (!d->rn[c]) { fprintf(stderr, "RNNoise allocation failed\n"); return -1; }
-        }
+        d->rn[c] = rnnoise_create(NULL);
+        if (!d->rn[c]) { fprintf(stderr, "RNNoise allocation failed\n"); return -1; }
     }
     return 0;
 }
@@ -624,18 +636,22 @@ static void mix_frame(DSP *d, const Options *o, float input[][8], unsigned n,
                 }
                 x = beam*(1-d->wide)+omni*d->wide;
             }
-            signal[0][i] = filter(&d->hp[0], x)*d->preamp;
+            signal[0][i] = (o->rate == 96000 && !o->nr ? x : filter(&d->hp[0], x))*d->preamp;
             if(o->channels == 2) signal[1][i] = signal[0][i];
         } else {
             for (unsigned c = 0; c < 2; ++c) {
                 float x = input[i][6+c];
+                /* AC107's top pair is ~18 dB hotter than the PDM array.
+                 * Pad before the filter/preamp; preserve unprocessed hires. */
+                if (o->mode == DIRECTIONAL && d->top_active) x *= 0.125f;
                 /* Missing AC107 must not produce silence/VAD=0 in directional
                  * mode: use the steered PDM array until the top pair is active. */
                 if(!d->top_active) {
                     x = 0;
                     for(unsigned mic = 0; mic < 6; mic++) x += aligned(d, at, mic)/6;
                 }
-                signal[c][i] = filter(&d->hp[c], x)*d->preamp;
+                signal[c][i] = (o->mode == HIRES || (o->rate == 96000 && !o->nr) ?
+                                x : filter(&d->hp[c], x))*d->preamp;
             }
         }
     }
@@ -648,10 +664,11 @@ static void finish_frame(DSP *d, const Options *o, float signal[2][MAX_FRAME],
     for (unsigned c = 0; c < o->channels; ++c)
         for (unsigned i = n; i < frame; ++i) signal[c][i] = 0;
     d->vad = 0;
-    float target_wet = !o->nr ? 0 : o->mode == AUTO && d->scene == MUSIC_LIVE ? 0.15f :
+    bool neural = o->nr && o->mode != HIRES;
+    float target_wet = !neural ? 0 : o->mode == AUTO && d->scene == MUSIC_LIVE ? 0.15f :
         (o->mode == CONFERENCE || (o->mode == AUTO && d->scene == MULTI_VOICE)) ? 0.65f : 1;
     /* Explicit off is a true neural bypass, not a residual wet blend. */
-    if (!o->nr) d->wet = 0;
+    if (!neural) d->wet = 0;
     else d->wet += 0.1f*(target_wet-d->wet);
     if (o->rate == 48000) {
         for (unsigned c = 0; c < o->channels; ++c) {
@@ -667,6 +684,37 @@ static void finish_frame(DSP *d, const Options *o, float signal[2][MAX_FRAME],
             if (o->nr && o->mode == AUTO && d->scene == OUTDOOR_WIND) {
                 float wind_gain = 0.65f+0.35f*d->vad;
                 for (unsigned i = 0; i < frame; ++i) signal[c][i] *= wind_gain;
+            }
+        }
+        d->dry_slot = (d->dry_slot+1)%NR_DELAY_FRAMES;
+    } else {
+        for (unsigned c = 0; c < o->channels; ++c) {
+            float reduced[480], delayed[MAX_FRAME];
+            memcpy(delayed, d->dry[d->dry_slot][c], frame*sizeof(float));
+            memcpy(d->dry[d->dry_slot][c], signal[c], frame*sizeof(float));
+            for (unsigned i = 0; i < frame; ++i) {
+                d->nr_history[c][d->nr_pos[c]] = signal[c][i];
+                if (i % 2 == 0) {
+                    float x = 0;
+                    for (unsigned tap = 0; tap < NR_FIR_N; ++tap)
+                        x += d->nr_fir[tap] *
+                             d->nr_history[c][(d->nr_pos[c]+NR_FIR_N-tap)%NR_FIR_N];
+                    reduced[i/2] = x*32768;
+                }
+                d->nr_pos[c] = (d->nr_pos[c]+1)%NR_FIR_N;
+            }
+            if (o->mode != HIRES) {
+                float vad = rnnoise_process_frame(d->rn[c], reduced, reduced);
+                d->vad = fmaxf(d->vad, clampf(vad, 0, 1));
+            }
+            /* Causal 2x linear interpolation, continuous across frame edges.
+             * Explicit off/hires returns the untouched delayed 96k signal. */
+            for (unsigned i = 0; i < frame/2; ++i) {
+                float current = reduced[i]/32768;
+                float even = 0.5f*(d->nr_previous[c]+current);
+                signal[c][2*i] = neural ? d->wet*even+(1-d->wet)*delayed[2*i] : delayed[2*i];
+                signal[c][2*i+1] = neural ? d->wet*current+(1-d->wet)*delayed[2*i+1] : delayed[2*i+1];
+                d->nr_previous[c] = current;
             }
         }
         d->dry_slot = (d->dry_slot+1)%NR_DELAY_FRAMES;
@@ -859,7 +907,9 @@ static void usage(FILE *f)
         "  [--status-file PATH] [--nr on|off] [--gain-db DB] [--raw-8ch NEW.wav]\n"
         "  [--stream-alsa PCM] [--stream-stdout] [--stream-rate 16000|48000] [--realtime]\n"
         "  [--stream-bits 16|24] (default 16; 24 is packed S24_3LE for USB UAC2)\n"
-        "  [--rate 16000|48000|96000] (WAV 24-bit; 16k uses 48k DSP then antialias decimation)\n"
+        "  [--rate 16000|48000|96000] (24-bit WAV; live recorder defaults 96k; files/bridge 48k)\n"
+        "  96k NR: anti-alias 2x decimation -> 48k RNNoise -> 2x interpolation.\n"
+        "  16k uses 48k neural DSP; 96k --nr off / hires preserves ultrasonic audio.\n"
         "SIGINT/SIGTERM: finalize; SIGUSR1/2: pause/resume; SIGHUP: MARK; SIGRTMIN+1: NR toggle.\n"
         "Telemetry: stdout, or stderr with --stream-stdout (stdout remains pure PCM).\n");
 }
@@ -952,10 +1002,15 @@ static int options(int argc, char **argv, Options *o)
     else if (!strcmp(o->name,"conference")) o->mode=CONFERENCE;
     else if (!strcmp(o->name,"hires")) o->mode=HIRES;
     else return -1;
-    if(!o->output_rate) o->output_rate = o->mode == HIRES ? 96000 : 48000;
+    if(!o->output_rate) {
+        /* Native 96k is the recorder default. Preserve the established 48k
+         * file-fixture/stream-bridge contract unless --rate is explicit. */
+        bool recorder = !o->in && !o->stream_alsa && !o->stream_stdout;
+        o->output_rate = o->mode == HIRES || recorder ? 96000 : 48000;
+    }
     o->rate = o->output_rate == 96000 ? 96000 : 48000;
     o->channels = o->mode == AUTO || o->mode == VOICE || o->mode == CONFERENCE ? 1 : 2;
-    if (o->rate == 96000) o->nr=false;
+    if (o->mode == HIRES) o->nr=false;
     if (o->rate == 96000 && (o->stream_alsa || o->stream_stdout)) {
         fprintf(stderr,"Stream bridge requires 48 kHz capture; hires records at 96 kHz\n"); return -1;
     }
@@ -993,7 +1048,7 @@ int main(int argc, char **argv)
     uint64_t captured=0, written=0;
     struct timespec start, end, cpu_start, cpu_end;
     clock_gettime(CLOCK_MONOTONIC,&start); clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&cpu_start);
-    if (!d || (o.rate == 48000 && rnnoise_get_frame_size() != 480)) {
+    if (!d || rnnoise_get_frame_size() != 480) {
         fprintf(stderr,"Allocation failed or incompatible RNNoise frame size\n"); goto done;
     }
     if (dsp_init(d,&o)) goto done;
@@ -1045,7 +1100,7 @@ int main(int argc, char **argv)
         } else if (!paused && timeline_paused) {
             timeline_paused=false; paused_ns+=monotonic_ns(now)-pause_start_ns;
         }
-        if (toggle && o.rate == 48000) o.nr = !o.nr;
+        if (toggle && o.mode != HIRES) o.nr = !o.nr;
         if(mode) {
             static const Mode modes[] = { AUTO, DIRECTIONAL, CONFERENCE, HIRES };
             static const char *const names[] = { "auto", "directional", "conference", "hires" };
@@ -1114,7 +1169,7 @@ int main(int argc, char **argv)
             mix_frame(d,&o,input,filled,signal);
             finish_frame(d,&o,signal,filled,frame,output);
             /* Drop neural lookahead startup and retain frame lengths for tail flushing. */
-            unsigned count=o.rate == 48000 ? output_count(pending,filled) : filled;
+            unsigned count=output_count(pending,filled);
             if (count && deliver(&out,playback,&o,d,output,count)) { result=1; break; }
             written+=count; filled=0;
             if (++ticks % 10 == 0 && telemetry(&o,d,written)) { result=1; break; }
@@ -1125,11 +1180,11 @@ int main(int argc, char **argv)
     if (!result && filled) {
         if (raw.f && writer_write(&raw,&input[0][0],filled)) result=1;
         mix_frame(d,&o,input,filled,signal); finish_frame(d,&o,signal,filled,frame,output);
-        unsigned count=o.rate == 48000 ? output_count(pending,filled) : filled;
+        unsigned count=output_count(pending,filled);
         if (count && deliver(&out,playback,&o,d,output,count)) result=1;
         written+=count;
     }
-    for (unsigned flush=0; !result && o.rate == 48000 && flush<NR_DELAY_FRAMES; ++flush) {
+    for (unsigned flush=0; !result && flush<NR_DELAY_FRAMES; ++flush) {
         memset(signal,0,sizeof signal);
         finish_frame(d,&o,signal,0,frame,output);
         unsigned count=output_count(pending,0);

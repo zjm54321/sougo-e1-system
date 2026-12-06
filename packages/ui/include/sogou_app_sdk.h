@@ -235,6 +235,13 @@ typedef struct {
 } hw_wifi_net_t;
 
 typedef struct {
+    bool connected;
+    int signal_dbm, signal_pct, frequency_mhz;
+    char ssid[64], security[48], network_type[24];
+    char ip[64], gateway[64], dns[160], mac_mode[16];
+} hw_wifi_detail_t;
+
+typedef struct {
     bool running;
     bool nr_on;
     bool mode2_active;
@@ -361,7 +368,7 @@ void hw_audio_rec_play(void);
 
 typedef struct {
     char mode[24];          /* auto, directional, conference, music_live */
-    unsigned sample_rate; /* 48000 (default), 96000, 16000; WAV is 24-bit */
+    unsigned sample_rate; /* 96000 (default), 48000, 16000; WAV is 24-bit */
     bool dual_save;         /* companion unprocessed eight-channel .raw8.wav */
 } hw_rec_config_t;
 void hw_rec_config_get(hw_rec_config_t *out);
@@ -400,6 +407,10 @@ void hw_wifi_scan(void);
 void hw_wifi_set_enabled(bool enabled);
 int  hw_wifi_get_networks(hw_wifi_net_t *out, int max_count);
 void hw_wifi_connect(const char *ssid, const char *password);
+void hw_wifi_get_detail(hw_wifi_detail_t *out);
+void hw_wifi_disconnect(void);
+void hw_wifi_forget(const char *ssid);
+void hw_wifi_set_mac_mode(const char *ssid, const char *mode); /* permanent | random */
 void hw_bt_set_enabled(bool enabled);
 void hw_bt_set_discoverable(bool enabled);
 void hw_usb_set_mode(const char *mode_id);
@@ -440,7 +451,9 @@ typedef const SogouAppDescriptor *(*sogou_app_entry_fn)(void);
 /* Extended SogouOS 1.0 hardware/service contracts. All calls are host-safe:
  * smoke mode changes in-memory state without touching hardware/service files. */
 #define SOGOU_OS_NAME "SogouOS 1.0"
-#define SOGOU_BUILD_ID "SE1A.261205.002"
+#ifndef SOGOU_BUILD_ID
+#define SOGOU_BUILD_ID "SE1A.unversioned"
+#endif
 
 typedef struct {
     uint64_t recordings_bytes, system_bytes, other_bytes, free_bytes, total_bytes;

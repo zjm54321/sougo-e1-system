@@ -32,7 +32,7 @@ typedef struct {
     lv_obj_t *toast_lbl;
     lv_obj_t *lbl_ready;
     lv_obj_t *settings_page;
-    lv_obj_t *mode_btn[4], *rate_btn[3], *dual_switch;
+    lv_obj_t *mode_btn[4], *rate_btn[3], *dual_switch, *dual_sub;
     bool recording, doa_active;
     float amps[WAVE_BARS];
     int mark_bar_pos[MAX_MARKS];
@@ -473,23 +473,28 @@ static void recorder_dots(lv_obj_t *page, unsigned active)
     }
 }
 
+static const unsigned k_rec_rates[3] = { 96000, 48000, 16000 };
+
 static void recorder_settings_sync(rec_ctx_t *ctx)
 {
     hw_rec_config_t config;
     hw_rec_config_get(&config);
     const m3_theme_t *th = m3_theme_get();
-    static const unsigned rates[] = { 48000, 96000, 16000 };
     for(int i = 0; i < 4; i++) {
         bool on = strcmp(config.mode, k_rec_modes[i]) == 0;
         lv_obj_set_style_bg_color(ctx->mode_btn[i], on ? th->primary : th->surface, 0);
         lv_obj_set_style_text_color(ctx->mode_btn[i], on ? th->on_primary : th->on_surface_variant, 0);
     }
     for(int i = 0; i < 3; i++) {
-        bool on = config.sample_rate == rates[i];
+        bool on = config.sample_rate == k_rec_rates[i];
         lv_obj_set_style_bg_color(ctx->rate_btn[i], on ? th->primary : th->surface, 0);
         lv_obj_set_style_text_color(ctx->rate_btn[i], on ? th->on_primary : th->on_surface_variant, 0);
     }
     m3_switch_set_checked(ctx->dual_switch, config.dual_save, false);
+    if(ctx->dual_sub) {
+        lv_label_set_text(ctx->dual_sub,
+                          config.dual_save ? "额外存一份 8 通道无损原声" : "仅保存降噪成品 WAV");
+    }
 }
 
 static void recorder_setting_click(lv_event_t *e)
@@ -499,24 +504,22 @@ static void recorder_setting_click(lv_event_t *e)
     hw_rec_config_t config;
     hw_rec_config_get(&config);
     if(choice < 4) snprintf(config.mode, sizeof(config.mode), "%s", k_rec_modes[choice]);
-    else if(choice < 7) {
-        static const unsigned rates[] = { 48000, 96000, 16000 };
-        config.sample_rate = rates[choice-4];
-    } else config.dual_save = !config.dual_save;
+    else if(choice < 7) config.sample_rate = k_rec_rates[choice - 4];
+    else config.dual_save = !config.dual_save;
     if(hw_rec_config_save(&config)) hw_haptic_confirm();
     recorder_settings_sync(ctx);
 }
 
 static lv_obj_t *recorder_segment(lv_obj_t *parent, rec_ctx_t *ctx,
-                                 const char *label, int choice)
+                                 const char *label, int choice, const lv_font_t *font)
 {
     const m3_theme_t *th = m3_theme_get();
     lv_obj_t *btn = m3_create_clean_obj(parent);
-    lv_obj_set_size(btn, 0, 44);
+    lv_obj_set_size(btn, 0, 42);
     lv_obj_set_flex_grow(btn, 1);
-    lv_obj_set_style_radius(btn, 12, 0);
+    lv_obj_set_style_radius(btn, 14, 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_font(btn, &font_cjk_14, 0);
+    lv_obj_set_style_text_font(btn, font, 0);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_user_data(btn, (void *)(intptr_t)choice);
     lv_obj_add_event_cb(btn, recorder_setting_click, LV_EVENT_CLICKED, ctx);
@@ -536,6 +539,7 @@ static void recorder_settings_pop(void *user)
     memset(ctx->mode_btn, 0, sizeof(ctx->mode_btn));
     memset(ctx->rate_btn, 0, sizeof(ctx->rate_btn));
     ctx->dual_switch = NULL;
+    ctx->dual_sub = NULL;
 }
 
 static void recorder_open_settings(rec_ctx_t *ctx)
@@ -549,36 +553,57 @@ static void recorder_open_settings(rec_ctx_t *ctx)
     lv_obj_set_style_bg_opa(page, LV_OPA_COVER, 0);
     m3_create_app_topbar(page, "录音设置", NULL, NULL);
     lv_obj_t *col = m3_create_clean_obj(page);
-    lv_obj_set_size(col, 296, 250);
-    lv_obj_set_pos(col, 12, 48);
+    lv_obj_set_size(col, 296, 254);
+    lv_obj_set_pos(col, 12, 46);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(col, 10, 0);
+    lv_obj_set_style_pad_row(col, 6, 0);
+    lv_obj_set_style_pad_bottom(col, 6, 0);
     lv_obj_add_flag(col, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(col, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(col, LV_SCROLLBAR_MODE_OFF);
     m3_create_section_label(col, "场景模式");
     lv_obj_t *modes = m3_create_group(col, 296);
-    lv_obj_t *mode_row = m3_create_group_item(modes, 52);
+    lv_obj_t *mode_row = m3_create_group_item(modes, 50);
     lv_obj_set_style_pad_all(mode_row, 4, 0);
     lv_obj_set_style_pad_column(mode_row, 4, 0);
     for(int i = 0; i < 4; i++)
-        ctx->mode_btn[i] = recorder_segment(mode_row, ctx, k_rec_mode_labels[i], i);
-    m3_create_section_label(col, "采样规格");
+        ctx->mode_btn[i] = recorder_segment(mode_row, ctx, k_rec_mode_labels[i], i, &font_cjk_14);
+    m3_create_section_label(col, "采样率 · 24bit");
     lv_obj_t *rates = m3_create_group(col, 296);
-    lv_obj_t *rate_row = m3_create_group_item(rates, 52);
+    lv_obj_t *rate_row = m3_create_group_item(rates, 50);
     lv_obj_set_style_pad_all(rate_row, 4, 0);
     lv_obj_set_style_pad_column(rate_row, 4, 0);
-    static const char *const labels[] = { "48kHz\n24bit", "96kHz\n24bit", "16kHz\n24bit" };
-    for(int i = 0; i < 3; i++) ctx->rate_btn[i] = recorder_segment(rate_row, ctx, labels[i], i+4);
+    static const char *const labels[] = { "96k", "48k", "16k" };
+    for(int i = 0; i < 3; i++)
+        ctx->rate_btn[i] = recorder_segment(rate_row, ctx, labels[i], i + 4, &font_cjk_16);
     lv_obj_t *save = m3_create_group(col, 296);
-    lv_obj_t *save_row = m3_create_group_item(save, 52);
+    lv_obj_t *save_row = m3_create_group_item(save, 66);
+    lv_obj_set_style_pad_left(save_row, 14, 0);
+    lv_obj_set_style_pad_right(save_row, 12, 0);
+    lv_obj_set_style_pad_column(save_row, 8, 0);
     lv_obj_add_flag(save_row, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_user_data(save_row, (void *)(intptr_t)7);
     lv_obj_add_event_cb(save_row, recorder_setting_click, LV_EVENT_CLICKED, ctx);
-    lv_obj_t *save_label = lv_label_create(save_row);
-    lv_label_set_text(save_label, "双份保存");
-    lv_obj_set_style_text_font(save_label, &font_cjk_14, 0);
+    m3_attach_ripple(save_row, th->primary, LV_OPA_20);
+
+    lv_obj_t *save_txt = m3_create_clean_obj(save_row);
+    lv_obj_set_flex_grow(save_txt, 1);
+    lv_obj_set_height(save_txt, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(save_txt, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(save_txt, 2, 0);
+
+    lv_obj_t *save_label = lv_label_create(save_txt);
+    lv_label_set_text(save_label, "同时保存原始8麦");
+    lv_obj_set_style_text_font(save_label, &font_cjk_16, 0);
     lv_obj_set_style_text_color(save_label, th->on_surface, 0);
+
+    ctx->dual_sub = lv_label_create(save_txt);
+    lv_label_set_text(ctx->dual_sub, "仅保存降噪成品 WAV");
+    lv_obj_set_style_text_font(ctx->dual_sub, &font_cjk_14, 0);
+    lv_obj_set_style_text_color(ctx->dual_sub, th->on_surface_variant, 0);
+    lv_label_set_long_mode(ctx->dual_sub, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(ctx->dual_sub, LV_PCT(100));
+
     ctx->dual_switch = m3_create_switch(save_row, false);
     lv_obj_remove_flag(ctx->dual_switch, LV_OBJ_FLAG_CLICKABLE);
     recorder_dots(page, 1);

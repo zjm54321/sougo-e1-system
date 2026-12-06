@@ -22,7 +22,7 @@
 
 #define VOLUME_DISMISS_MS       2500u
 #define POWER_LONGPRESS_MS       700u
-#define BOOTANIM_WAIT_MAX_MS    2500u
+#define BOOTANIM_WAIT_MAX_MS    8000u
 
 #define BOOTANIM_ACTIVE_PATH "/run/sogou/bootanim.active"
 #define BOOTANIM_DONE_PATH   "/run/sogou/bootanim.done"
@@ -352,7 +352,7 @@ static void push_notification(const char *title, const char *body)
         push_notification_ex(title, body, M3_ICON_SHIELD, "settings", "battery");
     } else if(strstr(t, "USB") || strstr(b, "UAC2") || strstr(b, "MTP")) {
         push_notification_ex(title, body, M3_ICON_USB, "settings", "usb");
-    } else if(strstr(t, "Wi-Fi") || strstr(t, "蓝牙") || strstr(t, "网络")) {
+    } else if(strstr(t, "WLAN") || strstr(t, "Wi-Fi") || strstr(t, "蓝牙") || strstr(t, "网络")) {
         push_notification_ex(title, body, M3_ICON_WIFI, "settings", "network");
     } else {
         push_notification_ex(title, body, M3_ICON_UPDATE, "settings", "system");
@@ -422,10 +422,29 @@ static void pop_overlay(void)
     sync_view_aliases();
 }
 
+static bool g_suppress_push_anim = false;
+
+static void reset_page_transform(lv_obj_t *obj)
+{
+    if(!obj || !lv_obj_is_valid(obj)) return;
+    lv_anim_delete(obj, NULL);
+    lv_obj_set_pos(obj, 0, 0);
+    lv_obj_set_style_transform_pivot_x(obj, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(obj, LV_PCT(50), 0);
+    lv_obj_set_style_transform_scale_x(obj, 256, 0);
+    lv_obj_set_style_transform_scale_y(obj, 256, 0);
+}
+
 static void page_slide_x(void *obj, int32_t x) { lv_obj_set_x(obj, x); }
+static void page_scale_xy(void *obj, int32_t s)
+{
+    lv_obj_set_style_transform_scale_x(obj, s, 0);
+    lv_obj_set_style_transform_scale_y(obj, s, 0);
+}
+
 static void animate_page_slide(lv_obj_t *obj, int32_t from)
 {
-    if(smoke_mode && !stress_mode) return;
+    if(!obj || (smoke_mode && !stress_mode)) return;
     lv_anim_delete(obj, page_slide_x);
     lv_obj_set_x(obj, from);
     lv_anim_t anim;
@@ -433,24 +452,51 @@ static void animate_page_slide(lv_obj_t *obj, int32_t from)
     lv_anim_set_var(&anim, obj);
     lv_anim_set_exec_cb(&anim, page_slide_x);
     lv_anim_set_values(&anim, from, 0);
-    lv_anim_set_duration(&anim, 260);
-    lv_anim_set_path_cb(&anim, m3_spring_fast_spatial);
+    lv_anim_set_duration(&anim, 160);
+    lv_anim_set_path_cb(&anim, m3_spring_effects);
     lv_anim_start(&anim);
+}
+
+/* Consistent zero-overshoot M3 spatial forward enter for Launcher, Apps & Settings subpages */
+static void animate_forward_enter(lv_obj_t *obj)
+{
+    if(!obj || (smoke_mode && !stress_mode)) return;
+    lv_anim_delete(obj, NULL);
+    lv_obj_set_style_transform_pivot_x(obj, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(obj, LV_PCT(50), 0);
+    lv_obj_set_pos(obj, 40, 0);
+    lv_obj_set_style_transform_scale_x(obj, 248, 0);
+    lv_obj_set_style_transform_scale_y(obj, 248, 0);
+
+    lv_anim_t ax;
+    lv_anim_init(&ax);
+    lv_anim_set_var(&ax, obj);
+    lv_anim_set_exec_cb(&ax, page_slide_x);
+    lv_anim_set_values(&ax, 40, 0);
+    lv_anim_set_duration(&ax, 160);
+    lv_anim_set_path_cb(&ax, m3_spring_effects);
+    lv_anim_start(&ax);
+
+    lv_anim_t as;
+    lv_anim_init(&as);
+    lv_anim_set_var(&as, obj);
+    lv_anim_set_exec_cb(&as, page_scale_xy);
+    lv_anim_set_values(&as, 248, 256);
+    lv_anim_set_duration(&as, 160);
+    lv_anim_set_path_cb(&as, m3_spring_effects);
+    lv_anim_start(&as);
 }
 
 static void pop_base(void)
 {
     if(base_count <= 1) return;
-    shell_view_t previous = base_stack[base_count - 1].view;
-    bool subpage = base_stack[base_count - 1].app_idx < 0;
     destroy_frame(&base_stack[--base_count]);
-    lv_obj_remove_flag(base_stack[base_count - 1].obj, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *revealed = base_stack[base_count - 1].obj;
+    lv_obj_remove_flag(revealed, LV_OBJ_FLAG_HIDDEN);
+    reset_page_transform(revealed);
     hw_presenter_set_active(base_stack[base_count - 1].app_idx >= 0 &&
         strcmp(g_apps[base_stack[base_count - 1].app_idx].id, "presenter") == 0);
     sync_view_aliases();
-    if(previous == SHELL_VIEW_STATUS_TILE || (subpage && g_active_app_idx >= 0 &&
-       strcmp(g_apps[g_active_app_idx].id, "recorder") == 0)) animate_page_slide(g_view_obj, -64);
-    else if(!smoke_mode || stress_mode) m3_animate_bloom(g_view_obj, 238, 256, 220);
 }
 
 static void destroy_current_view(void)
@@ -474,11 +520,14 @@ void shell_app_push_page(lv_obj_t *page, void (*on_pop)(void *), void *user)
         .view = SHELL_VIEW_APP, .obj = page, .app_idx = -1, .on_pop = on_pop, .pop_user = user
     };
     lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_pos(page, 0, 0);
+    reset_page_transform(page);
     sync_view_aliases();
-    if(!smoke_mode || stress_mode) m3_animate_bloom(page, 238, 256, 220);
-    if(g_active_app_idx >= 0 && strcmp(g_apps[g_active_app_idx].id, "recorder") == 0)
-        animate_page_slide(page, 64);
+    if(!g_suppress_push_anim && (!smoke_mode || stress_mode)) {
+        if(g_active_app_idx >= 0 && strcmp(g_apps[g_active_app_idx].id, "recorder") == 0)
+            animate_page_slide(page, 64);
+        else
+            animate_forward_enter(page);
+    }
 }
 
 static bool shell_launch_app_arg(const char *app_id, const char *arg);
@@ -571,7 +620,7 @@ static void shell_navigate(shell_view_t target, bool animate)
     sync_view_aliases();
     if(animate && (!smoke_mode || stress_mode)) {
         if(target == SHELL_VIEW_STATUS_TILE) animate_page_slide(obj, 64);
-        else m3_animate_bloom(obj, 238, 256, 220);
+        else animate_forward_enter(obj);
     }
 }
 
@@ -618,8 +667,8 @@ static bool shell_launch_app_arg(const char *app_id, const char *arg)
         base_stack[frame_index].ctx = g_apps[found].desc->on_create(app_root, &g_app_host);
     sync_view_aliases();
     hw_presenter_set_active(strcmp(app_id, "presenter") == 0);
-    if(!smoke_mode || stress_mode) {
-        m3_animate_bloom(g_view_obj, 238, 256, 220);
+    if((!smoke_mode || stress_mode) && g_view_obj == app_root) {
+        animate_forward_enter(app_root);
     }
     return true;
 }
@@ -790,6 +839,18 @@ static lv_obj_t *find_first_scrollable(lv_obj_t *obj)
     return NULL;
 }
 
+static bool swipe_back_allowed(void)
+{
+    /* Blocklist: desktop Watch Face/Tiles navigate horizontally; system
+     * Quick Settings/Notifications drawers dismiss vertically; Shutdown and
+     * PIN lock out back. Everything else allows right-swipe back by default. */
+    if(g_view == SHELL_VIEW_WATCHFACE || g_view == SHELL_VIEW_STATUS_TILE ||
+       g_view == SHELL_VIEW_QUICK_SETTINGS || g_view == SHELL_VIEW_NOTIFICATIONS ||
+       g_view == SHELL_VIEW_SHUTDOWN || g_view == VIEW_PIN)
+        return false;
+    return overlay_count > 0 || base_count > 1;
+}
+
 static void shell_on_swipe(lv_dir_t dir, int32_t down_x, int32_t down_y, int32_t dx, int32_t dy)
 {
     (void)down_y;
@@ -805,7 +866,7 @@ static void shell_on_swipe(lv_dir_t dir, int32_t down_x, int32_t down_y, int32_t
         animate_page_slide(g_view_obj, dir == LV_DIR_LEFT ? 64 : -64);
         executing_action = was;
         hw_haptic_tap();
-    } else if(!overlay_count && g_active_app_idx >= 0 &&
+    } else if(swipe_back_allowed() && !overlay_count && g_active_app_idx >= 0 &&
               strcmp(g_apps[g_active_app_idx].id, "recorder") == 0 &&
               (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT)) {
         if(dir == LV_DIR_RIGHT && base_stack[base_count - 1].app_idx < 0) shell_request_back();
@@ -814,65 +875,217 @@ static void shell_on_swipe(lv_dir_t dir, int32_t down_x, int32_t down_y, int32_t
                            dir == LV_DIR_LEFT ? KEY_LEFT : KEY_RIGHT, 1);
             if(!handled && dir == LV_DIR_RIGHT) shell_request_back();
         }
-    } else if(dir == LV_DIR_RIGHT && down_x < 44 && dx >= 90 && adx * 10 > ady * 13)
+    } else if(swipe_back_allowed() && dir == LV_DIR_RIGHT && down_x < 44 &&
+              dx >= 90 && adx * 10 > ady * 13)
         shell_request_back();
 }
 
-typedef enum { DRAG_NONE, DRAG_BACK, DRAG_QUICK_OPEN, DRAG_QUICK_CLOSE,
-               DRAG_NOTIF_OPEN, DRAG_NOTIF_CLOSE } drag_kind_t;
+typedef enum {
+    DRAG_NONE,
+    DRAG_BACK,
+    DRAG_QUICK_OPEN,
+    DRAG_QUICK_CLOSE,
+    DRAG_NOTIF_OPEN,
+    DRAG_NOTIF_CLOSE,
+    DRAG_TILE_LEFT,
+    DRAG_TILE_RIGHT,
+    DRAG_REC_OPEN,
+    DRAG_REC_CLOSE
+} drag_kind_t;
+
 static struct {
     drag_kind_t kind;
-    lv_obj_t *obj, *scrim;
+    lv_obj_t *obj, *under, *adj, *scrim;
+    bool under_was_hidden, adj_is_home;
+    unsigned next_tile;
     bool settling, commit;
     uint32_t started;
 } gesture;
-static void cancel_gesture(void)
+
+static bool is_recorder_active(void)
 {
-    if(gesture.obj && lv_obj_is_valid(gesture.obj)) {
-        lv_anim_delete(gesture.obj, NULL);
-        lv_obj_set_pos(gesture.obj, 0, 0);
-    }
-    if(gesture.scrim && lv_obj_is_valid(gesture.scrim)) lv_obj_delete(gesture.scrim);
-    memset(&gesture, 0, sizeof(gesture));
+    return !overlay_count && g_active_app_idx >= 0 &&
+           strcmp(g_apps[g_active_app_idx].id, "recorder") == 0;
+}
+
+static bool is_recorder_settings_top(void)
+{
+    return is_recorder_active() && base_count > 1 &&
+           base_stack[base_count - 1].app_idx < 0;
 }
 
 static int32_t drag_clamp(int32_t v, int32_t lo, int32_t hi)
 {
     return v < lo ? lo : v > hi ? hi : v;
 }
-static void drag_x(void *obj, int32_t value) { lv_obj_set_x(obj, drag_clamp(value, 0, 320)); }
+
+static void apply_back_progress(int32_t raw_x)
+{
+    int32_t x = drag_clamp(raw_x, 0, 320);
+    if(gesture.obj && lv_obj_is_valid(gesture.obj)) lv_obj_set_x(gesture.obj, x);
+    if(gesture.under && lv_obj_is_valid(gesture.under)) {
+        int32_t ux = -32 + (32 * x) / 320;
+        int32_t us = 246 + (10 * x) / 320;
+        lv_obj_set_x(gesture.under, ux);
+        lv_obj_set_style_transform_scale_x(gesture.under, us, 0);
+        lv_obj_set_style_transform_scale_y(gesture.under, us, 0);
+    }
+    if(gesture.scrim && lv_obj_is_valid(gesture.scrim)) {
+        lv_obj_set_style_bg_opa(gesture.scrim, (lv_opa_t)((LV_OPA_50 * (320 - x)) / 320), 0);
+    }
+}
+
+static void apply_horiz_pair(int32_t raw_d)
+{
+    bool to_left = (gesture.kind == DRAG_TILE_LEFT || gesture.kind == DRAG_REC_OPEN);
+    int32_t d = to_left ? drag_clamp(raw_d, -320, 0) : drag_clamp(raw_d, 0, 320);
+    if(gesture.obj && lv_obj_is_valid(gesture.obj)) lv_obj_set_x(gesture.obj, d);
+    if(gesture.adj && lv_obj_is_valid(gesture.adj)) {
+        lv_obj_set_x(gesture.adj, to_left ? (320 + d) : (-320 + d));
+    }
+}
+
+static void cancel_gesture(void)
+{
+    drag_kind_t kind = gesture.kind;
+    lv_obj_t *obj = gesture.obj;
+    lv_obj_t *under = gesture.under;
+    lv_obj_t *adj = gesture.adj;
+    lv_obj_t *scrim = gesture.scrim;
+    bool under_was_hidden = gesture.under_was_hidden;
+    bool adj_is_home = gesture.adj_is_home;
+    memset(&gesture, 0, sizeof(gesture));
+
+    if(obj && lv_obj_is_valid(obj)) reset_page_transform(obj);
+    if(under && lv_obj_is_valid(under)) {
+        reset_page_transform(under);
+        if(under_was_hidden) lv_obj_add_flag(under, LV_OBJ_FLAG_HIDDEN);
+    }
+    if(adj && lv_obj_is_valid(adj)) {
+        if((kind == DRAG_TILE_LEFT || kind == DRAG_TILE_RIGHT) && !adj_is_home) {
+            lv_anim_delete(adj, NULL);
+            lv_obj_delete(adj);
+        } else {
+            reset_page_transform(adj);
+            if(adj_is_home && base_count > 1) lv_obj_add_flag(adj, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if(scrim && lv_obj_is_valid(scrim)) lv_obj_delete(scrim);
+}
+
+static void drag_back_exec(void *obj, int32_t value) { (void)obj; apply_back_progress(value); }
+static void drag_pair_exec(void *obj, int32_t value) { (void)obj; apply_horiz_pair(value); }
 static void drag_y(void *obj, int32_t value) { lv_obj_set_y(obj, drag_clamp(value, -320, 320)); }
+
 static void drag_complete(lv_anim_t *anim)
 {
     (void)anim;
     drag_kind_t kind = gesture.kind;
     bool commit = gesture.commit;
     lv_obj_t *obj = gesture.obj;
+    lv_obj_t *under = gesture.under;
+    lv_obj_t *adj = gesture.adj;
+    bool under_was_hidden = gesture.under_was_hidden;
+    bool adj_is_home = gesture.adj_is_home;
+    unsigned next_tile = gesture.next_tile;
     if(gesture.scrim && lv_obj_is_valid(gesture.scrim)) lv_obj_delete(gesture.scrim);
     memset(&gesture, 0, sizeof(gesture));
+
     if(kind == DRAG_BACK) {
-        if(commit) shell_request_back();
-        else {
-            if(obj && lv_obj_is_valid(obj)) lv_obj_set_x(obj, 0);
-            if(!overlay_count && base_count > 1)
-                lv_obj_add_flag(base_stack[base_count - 2].obj, LV_OBJ_FLAG_HIDDEN);
+        if(commit) {
+            if(obj && lv_obj_is_valid(obj)) lv_obj_set_x(obj, 320);
+            if(under && lv_obj_is_valid(under)) reset_page_transform(under);
+            shell_request_back();
+        } else {
+            if(obj && lv_obj_is_valid(obj)) reset_page_transform(obj);
+            if(under && lv_obj_is_valid(under)) {
+                reset_page_transform(under);
+                if(under_was_hidden) lv_obj_add_flag(under, LV_OBJ_FLAG_HIDDEN);
+            }
         }
-    } else if((kind == DRAG_QUICK_OPEN || kind == DRAG_NOTIF_OPEN) ? !commit : commit)
+    } else if(kind == DRAG_TILE_LEFT || kind == DRAG_TILE_RIGHT) {
+        if(commit) {
+            tile_index = next_tile;
+            if(adj_is_home) {
+                while(base_count > 1) destroy_frame(&base_stack[--base_count]);
+                if(base_count) {
+                    lv_obj_remove_flag(base_stack[0].obj, LV_OBJ_FLAG_HIDDEN);
+                    reset_page_transform(base_stack[0].obj);
+                }
+                sync_view_aliases();
+            } else {
+                while(base_count > 1) destroy_frame(&base_stack[--base_count]);
+                if(base_count) {
+                    lv_obj_add_flag(base_stack[0].obj, LV_OBJ_FLAG_HIDDEN);
+                    reset_page_transform(base_stack[0].obj);
+                }
+                if(adj && lv_obj_is_valid(adj) && base_count < BASE_STACK_MAX) {
+                    reset_page_transform(adj);
+                    base_stack[base_count++] = (view_frame_t){
+                        .view = SHELL_VIEW_STATUS_TILE, .obj = adj, .app_idx = -1
+                    };
+                }
+                hw_presenter_set_active(false);
+                sync_view_aliases();
+            }
+            hw_haptic_tap();
+        } else {
+            if(obj && lv_obj_is_valid(obj)) reset_page_transform(obj);
+            if(adj && lv_obj_is_valid(adj)) {
+                if(adj_is_home) {
+                    reset_page_transform(adj);
+                    lv_obj_add_flag(adj, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_delete(adj);
+                }
+            }
+        }
+    } else if(kind == DRAG_REC_OPEN) {
+        if(commit) {
+            if(obj && lv_obj_is_valid(obj)) {
+                reset_page_transform(obj);
+                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            }
+            if(adj && lv_obj_is_valid(adj)) reset_page_transform(adj);
+        } else {
+            if(obj && lv_obj_is_valid(obj)) reset_page_transform(obj);
+            if(adj && lv_obj_is_valid(adj)) lv_obj_set_x(adj, 320);
+            shell_request_back();
+        }
+    } else if(kind == DRAG_REC_CLOSE) {
+        if(commit) {
+            if(obj && lv_obj_is_valid(obj)) lv_obj_set_x(obj, 320);
+            if(adj && lv_obj_is_valid(adj)) reset_page_transform(adj);
+            shell_request_back();
+        } else {
+            if(obj && lv_obj_is_valid(obj)) reset_page_transform(obj);
+            if(adj && lv_obj_is_valid(adj)) {
+                reset_page_transform(adj);
+                lv_obj_add_flag(adj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    } else if((kind == DRAG_QUICK_OPEN || kind == DRAG_NOTIF_OPEN) ? !commit : commit) {
         pop_overlay();
+    }
 }
+
 static void drag_settle(int32_t target, bool commit)
 {
     gesture.settling = true; gesture.commit = commit;
     lv_anim_t anim; lv_anim_init(&anim);
     lv_anim_set_var(&anim, gesture.obj);
-    bool horizontal = gesture.kind == DRAG_BACK;
-    lv_anim_set_exec_cb(&anim, horizontal ? drag_x : drag_y);
-    lv_anim_set_values(&anim, horizontal ? lv_obj_get_x(gesture.obj) : lv_obj_get_y(gesture.obj), target);
-    lv_anim_set_duration(&anim, 360);
-    lv_anim_set_path_cb(&anim, m3_spring_default_spatial);
+    bool is_back = gesture.kind == DRAG_BACK;
+    bool is_pair = (gesture.kind == DRAG_TILE_LEFT || gesture.kind == DRAG_TILE_RIGHT ||
+                    gesture.kind == DRAG_REC_OPEN || gesture.kind == DRAG_REC_CLOSE);
+    lv_anim_set_exec_cb(&anim, is_back ? drag_back_exec : is_pair ? drag_pair_exec : drag_y);
+    int32_t start = (is_back || is_pair) ? lv_obj_get_x(gesture.obj) : lv_obj_get_y(gesture.obj);
+    lv_anim_set_values(&anim, start, target);
+    lv_anim_set_duration(&anim, is_back ? (commit ? 140 : 160) : is_pair ? 160 : 200);
+    lv_anim_set_path_cb(&anim, m3_spring_effects);
     lv_anim_set_completed_cb(&anim, drag_complete);
     lv_anim_start(&anim);
 }
+
 static bool shell_on_drag(int32_t sx, int32_t sy, int32_t dx, int32_t dy, bool release)
 {
     if(g_view == SHELL_VIEW_SHUTDOWN || g_view == VIEW_PIN || gesture.settling) return gesture.settling;
@@ -888,22 +1101,87 @@ static bool shell_on_drag(int32_t sx, int32_t sy, int32_t dx, int32_t dy, bool r
             lv_obj_t *sc = find_first_scrollable(g_view_obj);
             if(sc && lv_obj_get_scroll_y(sc) > 4) return false;
             gesture.kind = DRAG_NOTIF_CLOSE;
-        } else if(sx < 44 && dx > 12 && adx * 10 > ady * 13 &&
-                  (overlay_count || (base_count > 1 && g_view != SHELL_VIEW_STATUS_TILE)))
+        } else if(!overlay_count && (g_view == SHELL_VIEW_WATCHFACE || g_view == SHELL_VIEW_STATUS_TILE) &&
+                  adx > 12 && adx * 10 > ady * 13)
+            gesture.kind = (dx < 0) ? DRAG_TILE_LEFT : DRAG_TILE_RIGHT;
+        else if(is_recorder_settings_top() && dx > 12 && adx * 10 > ady * 13)
+            gesture.kind = DRAG_REC_CLOSE;
+        else if(is_recorder_active() && !is_recorder_settings_top() && dx < -12 && adx * 10 > ady * 13)
+            gesture.kind = DRAG_REC_OPEN;
+        else if(swipe_back_allowed() && sx < 44 && dx > 12 && adx * 10 > ady * 13)
             gesture.kind = DRAG_BACK;
         else return false;
+
         gesture.started = ui_millis();
-        bool was = executing_action; executing_action = true;
-        if(gesture.kind == DRAG_QUICK_OPEN) shell_navigate(SHELL_VIEW_QUICK_SETTINGS, false);
-        if(gesture.kind == DRAG_NOTIF_OPEN) shell_navigate(SHELL_VIEW_NOTIFICATIONS, false);
-        executing_action = was;
-        gesture.obj = g_view_obj;
-        lv_anim_delete(gesture.obj, NULL);
-        lv_obj_set_style_transform_scale_x(gesture.obj, 256, 0);
-        lv_obj_set_style_transform_scale_y(gesture.obj, 256, 0);
-        if(gesture.kind == DRAG_BACK) {
-            if(!overlay_count && base_count > 1)
-                lv_obj_remove_flag(base_stack[base_count - 2].obj, LV_OBJ_FLAG_HIDDEN);
+        if(gesture.kind == DRAG_QUICK_OPEN || gesture.kind == DRAG_NOTIF_OPEN) {
+            bool was = executing_action; executing_action = true;
+            shell_navigate(gesture.kind == DRAG_QUICK_OPEN ? SHELL_VIEW_QUICK_SETTINGS : SHELL_VIEW_NOTIFICATIONS, false);
+            executing_action = was;
+            gesture.obj = g_view_obj;
+            reset_page_transform(gesture.obj);
+        } else if(gesture.kind == DRAG_QUICK_CLOSE || gesture.kind == DRAG_NOTIF_CLOSE) {
+            gesture.obj = g_view_obj;
+            reset_page_transform(gesture.obj);
+        } else if(gesture.kind == DRAG_TILE_LEFT || gesture.kind == DRAG_TILE_RIGHT) {
+            gesture.obj = g_view_obj;
+            reset_page_transform(gesture.obj);
+            gesture.next_tile = (tile_index + (gesture.kind == DRAG_TILE_LEFT ? 1u : 2u)) % 3u;
+            hw_snapshot_t snap; hw_snapshot(&snap);
+            if(gesture.next_tile == 0 && base_count > 0) {
+                gesture.adj = base_stack[0].obj;
+                gesture.adj_is_home = true;
+                lv_obj_remove_flag(gesture.adj, LV_OBJ_FLAG_HIDDEN);
+                shell_update_watchface(gesture.adj, &snap, smoke_mode);
+            } else {
+                gesture.adj_is_home = false;
+                if(gesture.next_tile == 2) gesture.adj = shell_build_shortcuts_tile(g_root);
+                else {
+                    gesture.adj = shell_build_status_tile(g_root, &g_shell_cb);
+                    shell_update_status_tile(gesture.adj, &snap, smoke_mode);
+                }
+            }
+            if(!gesture.adj) { memset(&gesture, 0, sizeof(gesture)); return false; }
+            reset_page_transform(gesture.adj);
+            lv_obj_move_foreground(gesture.adj);
+        } else if(gesture.kind == DRAG_REC_OPEN) {
+            lv_obj_t *main_obj = g_view_obj;
+            g_suppress_push_anim = true;
+            if(g_apps[g_active_app_idx].desc && g_apps[g_active_app_idx].desc->on_key)
+                g_apps[g_active_app_idx].desc->on_key(g_active_app_ctx, KEY_LEFT, 1);
+            g_suppress_push_anim = false;
+            if(!g_view_obj || g_view_obj == main_obj) { memset(&gesture, 0, sizeof(gesture)); return false; }
+            gesture.obj = main_obj;
+            gesture.adj = g_view_obj;
+            lv_obj_remove_flag(gesture.obj, LV_OBJ_FLAG_HIDDEN);
+            reset_page_transform(gesture.obj);
+            reset_page_transform(gesture.adj);
+            lv_obj_move_foreground(gesture.adj);
+        } else if(gesture.kind == DRAG_REC_CLOSE) {
+            gesture.obj = g_view_obj;
+            gesture.adj = base_stack[base_count - 2].obj;
+            lv_obj_remove_flag(gesture.adj, LV_OBJ_FLAG_HIDDEN);
+            reset_page_transform(gesture.obj);
+            reset_page_transform(gesture.adj);
+            lv_obj_move_foreground(gesture.obj);
+        } else if(gesture.kind == DRAG_BACK) {
+            gesture.obj = g_view_obj;
+            reset_page_transform(gesture.obj);
+            if(!overlay_count && base_count > 1) {
+                gesture.under = base_stack[base_count - 2].obj;
+                gesture.under_was_hidden = true;
+                lv_obj_remove_flag(gesture.under, LV_OBJ_FLAG_HIDDEN);
+            } else if(overlay_count > 1) {
+                gesture.under = overlay_stack[overlay_count - 2].obj;
+                gesture.under_was_hidden = false;
+            } else if(overlay_count == 1 && base_count > 0) {
+                gesture.under = base_stack[base_count - 1].obj;
+                gesture.under_was_hidden = false;
+            }
+            if(gesture.under && lv_obj_is_valid(gesture.under)) {
+                lv_anim_delete(gesture.under, NULL);
+                lv_obj_set_style_transform_pivot_x(gesture.under, LV_PCT(50), 0);
+                lv_obj_set_style_transform_pivot_y(gesture.under, LV_PCT(50), 0);
+            }
             gesture.scrim = m3_create_clean_obj(lv_obj_get_parent(gesture.obj));
             lv_obj_set_size(gesture.scrim, 320, 320);
             lv_obj_set_style_bg_color(gesture.scrim, lv_color_black(), 0);
@@ -911,21 +1189,32 @@ static bool shell_on_drag(int32_t sx, int32_t sy, int32_t dx, int32_t dy, bool r
             lv_obj_move_foreground(gesture.obj);
         }
     }
+
     int32_t distance = 0;
     switch(gesture.kind) {
-    case DRAG_BACK: distance = dx; drag_x(gesture.obj, dx); break;
-    case DRAG_QUICK_OPEN: distance = dy; drag_y(gesture.obj, -320 + drag_clamp(dy, 0, 320)); break;
+    case DRAG_BACK:        distance = dx;  apply_back_progress(dx); break;
+    case DRAG_TILE_LEFT:   distance = -dx; apply_horiz_pair(dx); break;
+    case DRAG_TILE_RIGHT:  distance = dx;  apply_horiz_pair(dx); break;
+    case DRAG_REC_OPEN:    distance = -dx; apply_horiz_pair(dx); break;
+    case DRAG_REC_CLOSE:   distance = dx;  apply_horiz_pair(dx); break;
+    case DRAG_QUICK_OPEN:  distance = dy;  drag_y(gesture.obj, -320 + drag_clamp(dy, 0, 320)); break;
     case DRAG_QUICK_CLOSE: distance = -dy; drag_y(gesture.obj, drag_clamp(dy, -320, 0)); break;
-    case DRAG_NOTIF_OPEN: distance = -dy; drag_y(gesture.obj, 320 + drag_clamp(dy, -320, 0)); break;
-    case DRAG_NOTIF_CLOSE: distance = dy; drag_y(gesture.obj, drag_clamp(dy, 0, 320)); break;
+    case DRAG_NOTIF_OPEN:  distance = -dy; drag_y(gesture.obj, 320 + drag_clamp(dy, -320, 0)); break;
+    case DRAG_NOTIF_CLOSE: distance = dy;  drag_y(gesture.obj, drag_clamp(dy, 0, 320)); break;
     case DRAG_NONE: break;
     }
+
     if(release) {
-        bool commit = distance >= 90;
-        if(gesture.kind != DRAG_BACK && distance >= 40 && ui_millis() - gesture.started < 160u)
+        bool is_pair = (gesture.kind == DRAG_TILE_LEFT || gesture.kind == DRAG_TILE_RIGHT ||
+                        gesture.kind == DRAG_REC_OPEN || gesture.kind == DRAG_REC_CLOSE);
+        bool commit = distance >= (is_pair ? 72 : 90);
+        if(gesture.kind != DRAG_BACK && distance >= (is_pair ? 36 : 40) &&
+           ui_millis() - gesture.started < (is_pair ? 180u : 160u))
             commit = true;
         int32_t target = 0;
         if(gesture.kind == DRAG_BACK) target = commit ? 320 : 0;
+        else if(gesture.kind == DRAG_TILE_LEFT || gesture.kind == DRAG_REC_OPEN) target = commit ? -320 : 0;
+        else if(gesture.kind == DRAG_TILE_RIGHT || gesture.kind == DRAG_REC_CLOSE) target = commit ? 320 : 0;
         else if(gesture.kind == DRAG_QUICK_OPEN) target = commit ? 0 : -320;
         else if(gesture.kind == DRAG_QUICK_CLOSE) target = commit ? -320 : 0;
         else if(gesture.kind == DRAG_NOTIF_OPEN) target = commit ? 0 : 320;
@@ -1001,7 +1290,7 @@ static void shell_on_key(unsigned code, int value)
             while(overlay_count) pop_overlay();
             while(base_count > 1) pop_base();
             tile_index = 0;
-            if(!launcher_open) shell_navigate(SHELL_VIEW_LAUNCHER, false);
+            if(!launcher_open) shell_navigate(SHELL_VIEW_LAUNCHER, true);
             executing_action = was;
             hw_haptic_tap(); return;
         }
@@ -1134,7 +1423,7 @@ static void maybe_auto_suspend(uint32_t now)
     int rc = glob("/dev/pts/[0-9]*", 0, NULL, &sessions);
     bool active_terminal = rc != GLOB_NOMATCH; /* Also defer on an unreadable PTY set. */
     globfree(&sessions);
-    if(active_terminal) return;
+    if(active_terminal || access("/run/sogou/inhibit-suspend", F_OK) == 0) return;
     auto_suspend_requested = true;
     hw_power_action(HW_POWER_SUSPEND);
 }
@@ -1243,6 +1532,20 @@ static bool write_ppm(const char *path, lv_display_t *display)
     return ok;
 }
 
+static lv_obj_t *stress_label(lv_obj_t *obj, const char *text);
+
+static bool smoke_click_label(const char *text)
+{
+    lv_obj_t *obj = stress_label(g_view_obj, text);
+    while(obj && !lv_obj_has_flag(obj, LV_OBJ_FLAG_CLICKABLE)) obj = lv_obj_get_parent(obj);
+    if(!obj || obj == g_root) {
+        fprintf(stderr, "SMOKE: missing clickable label: %s\n", text);
+        return false;
+    }
+    lv_obj_send_event(obj, LV_EVENT_CLICKED, NULL);
+    return true;
+}
+
 static int run_smoke_suite(lv_display_t *display, const char *preview_dir)
 {
     mkdir(preview_dir, 0755);
@@ -1282,12 +1585,17 @@ static int run_smoke_suite(lv_display_t *display, const char *preview_dir)
     if(!write_ppm(out, display)) return 1;
     pop_base();
 
-    /* 06: Pixel Recorder x M3 (0 deg Top Center DOA + Battery/Storage Capsule) */
+    /* 06: Pixel Recorder x M3 + Recorder Settings (96k|48k|16k + dual-save) */
     if(!shell_launch_app("recorder")) {
         fprintf(stderr, "ERROR: failed to load recorder plugin\n");
         return 1;
     }
     snprintf(out, sizeof(out), "%s/06_recorder_status.ppm", preview_dir);
+    if(!write_ppm(out, display)) return 1;
+    if(g_active_app_idx >= 0 && g_apps[g_active_app_idx].desc && g_apps[g_active_app_idx].desc->on_key) {
+        g_apps[g_active_app_idx].desc->on_key(g_active_app_ctx, KEY_LEFT, 1);
+    }
+    snprintf(out, sizeof(out), "%s/recorder_settings.ppm", preview_dir);
     if(!write_ppm(out, display)) return 1;
 
     /* Open the same deep links that live notifications and shell actions use. */
@@ -1301,6 +1609,17 @@ static int run_smoke_suite(lv_display_t *display, const char *preview_dir)
         snprintf(out, sizeof(out), "%s/%s.ppm", preview_dir, settings_previews[i].name);
         if(!write_ppm(out, display)) return 1;
     }
+
+    /* Official Android 16 / Wear OS 6 WLAN previews: Main, Detail, Mini QWERTY Keyboard */
+    snprintf(out, sizeof(out), "%s/wlan_main.ppm", preview_dir);
+    if(!write_ppm(out, display)) return 1;
+    if(!smoke_click_label("Studio-5G")) return 1;
+    snprintf(out, sizeof(out), "%s/wlan_detail.ppm", preview_dir);
+    if(!write_ppm(out, display)) return 1;
+    pop_base();
+    if(!smoke_click_label("Pixel-Hotspot")) return 1;
+    snprintf(out, sizeof(out), "%s/wlan_keyboard.ppm", preview_dir);
+    if(!write_ppm(out, display)) return 1;
     while(base_count > 1) pop_base();
 
     /* 09: Pure Symmetric 2x2 Power Menu */
@@ -1343,7 +1662,7 @@ static int run_smoke_suite(lv_display_t *display, const char *preview_dir)
     hw_bt_set_test_pair_request(NULL);
     poll_pair_overlay();
 
-    printf("Smoke test passed: loaded %d app plugins and rendered 18 Wear OS 6 M3 Expressive screens.\n", g_app_count);
+    printf("Smoke test passed: loaded %d app plugins and rendered 22 Wear OS 6 M3 Expressive screens.\n", g_app_count);
     return 0;
 }
 
@@ -1425,6 +1744,16 @@ static lv_obj_t *stress_label(lv_obj_t *obj, const char *text)
         if(found) return found;
     }
     return NULL;
+}
+
+static unsigned stress_label_count(lv_obj_t *obj, const char *text)
+{
+    if(!obj) return 0;
+    unsigned count = (lv_obj_check_type(obj, &lv_label_class) && strcmp(lv_label_get_text(obj), text) == 0) ? 1u : 0u;
+    for(uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
+        count += stress_label_count(lv_obj_get_child(obj, i), text);
+    }
+    return count;
 }
 
 static bool stress_click_label(lv_indev_t *indev, const char *text)
@@ -1592,6 +1921,14 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(base_stack[0].obj == home_root && lv_obj_is_valid(home_root));
     stress_sample(indev, 160, 174, false); stress_frames(24);
     REQUIRE(lv_obj_get_y(g_view_obj) == 0);
+    lv_obj_t *quick_root = g_view_obj;
+    stress_sample(indev, 20, 160, true);
+    stress_sample(indev, 180, 160, true);
+    REQUIRE(gesture.kind == DRAG_NONE && lv_obj_get_x(quick_root) == 0);
+    stress_sample(indev, 180, 160, false); stress_frames(24);
+    REQUIRE(g_view == SHELL_VIEW_QUICK_SETTINGS && g_view_obj == quick_root && overlay_count == 1);
+    shell_on_swipe(LV_DIR_RIGHT, 20, 160, 160, 0); process_pending_action();
+    REQUIRE(g_view == SHELL_VIEW_QUICK_SETTINGS && g_view_obj == quick_root && overlay_count == 1);
     stress_sample(indev, 160, 180, true);
     stress_sample(indev, 160, 20, true);
     REQUIRE(lv_obj_get_y(g_view_obj) == -160);
@@ -1609,6 +1946,14 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(g_view == SHELL_VIEW_NOTIFICATIONS && lv_obj_get_y(g_view_obj) == 160);
     stress_sample(indev, 160, 146, false); stress_frames(24);
     REQUIRE(lv_obj_get_y(g_view_obj) == 0);
+    lv_obj_t *notif_root = g_view_obj;
+    stress_sample(indev, 20, 160, true);
+    stress_sample(indev, 180, 160, true);
+    REQUIRE(gesture.kind == DRAG_NONE && lv_obj_get_x(notif_root) == 0);
+    stress_sample(indev, 180, 160, false); stress_frames(24);
+    REQUIRE(g_view == SHELL_VIEW_NOTIFICATIONS && g_view_obj == notif_root && overlay_count == 1);
+    shell_on_swipe(LV_DIR_RIGHT, 20, 160, 160, 0); process_pending_action();
+    REQUIRE(g_view == SHELL_VIEW_NOTIFICATIONS && g_view_obj == notif_root && overlay_count == 1);
     stress_sample(indev, 160, 30, true);
     stress_sample(indev, 160, 190, true);
     REQUIRE(lv_obj_get_y(g_view_obj) == 160);
@@ -1620,15 +1965,37 @@ static int run_stress_suite(lv_display_t *display)
     stress_sample(indev, 20, 140, true);
     stress_sample(indev, 70, 140, true);
     REQUIRE(lv_obj_get_x(g_view_obj) == 50 && base_count == 2);
+    REQUIRE(!lv_obj_has_flag(home_root, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_get_x(home_root) == -32 + (32 * 50) / 320);
     stress_sample(indev, 70, 140, false); stress_frames(24);
     REQUIRE(g_view_obj == launcher_root && lv_obj_get_x(g_view_obj) == 0);
+    REQUIRE(lv_obj_has_flag(home_root, LV_OBJ_FLAG_HIDDEN));
     stress_sample(indev, 20, 140, true);
-    stress_sample(indev, 110, 140, true);
-    REQUIRE(lv_obj_get_x(g_view_obj) == 90);
-    stress_sample(indev, 110, 140, false); stress_frames(24);
+    stress_sample(indev, 180, 140, true);
+    REQUIRE(lv_obj_get_x(g_view_obj) == 160);
+    REQUIRE(lv_obj_get_x(home_root) == -16);
+    REQUIRE(lv_obj_get_style_transform_scale_x(home_root, 0) == 251);
+    stress_sample(indev, 180, 140, false); stress_frames(24);
     REQUIRE(g_view_obj == home_root && base_count == 1);
+    REQUIRE(lv_obj_get_x(home_root) == 0 && lv_obj_get_style_transform_scale_x(home_root, 0) == 256);
+
+    /* 1:1 finger-tracking horizontal swipe on Watch Face <-> Status Tile */
+    stress_sample(indev, 280, 160, true);
+    stress_sample(indev, 160, 160, true);
+    REQUIRE(gesture.kind == DRAG_TILE_LEFT && lv_obj_get_x(home_root) == -120);
+    REQUIRE(gesture.adj && lv_obj_get_x(gesture.adj) == 200);
+    stress_sample(indev, 160, 160, false); stress_frames(24);
+    REQUIRE(g_view == SHELL_VIEW_STATUS_TILE && tile_index == 1 && lv_obj_get_x(g_view_obj) == 0);
+    stress_sample(indev, 40, 160, true);
+    stress_sample(indev, 180, 160, true);
+    REQUIRE(gesture.kind == DRAG_TILE_RIGHT && lv_obj_get_x(g_view_obj) == 140);
+    REQUIRE(lv_obj_get_x(home_root) == -180);
+    stress_sample(indev, 180, 160, false); stress_frames(24);
+    REQUIRE(g_view_obj == home_root && tile_index == 0 && lv_obj_get_x(home_root) == 0);
     printf("DRAG PASS: live half-open QS -160px and Notifications +160px; "
-           "reverse dismiss; 32px shade cancel; edge x=50px cancel / 90px commit; retained Home.\n");
+           "QS/Notifications right-swipe blocked (drag + release router), vertical reverse dismiss; "
+           "32px shade cancel; app-only predictive back parallax -32->0 & 246->256; "
+           "1:1 horizontal Watch Face <-> Status Tile; retained Home.\n");
 
     /* Volume is a separate Z-layer; returning must preserve the real page,
      * its app context, its controls and its scroll position. */
@@ -1799,26 +2166,47 @@ static int run_stress_suite(lv_display_t *display)
      * ===================================================================== */
     hw_rec_stop();
     REQUIRE(stress_app("recorder"));
+    lv_obj_t *rec_main_obj = g_view_obj;
     hw_snapshot_t standby;
     hw_snapshot(&standby);
     REQUIRE(!standby.dsp.recording && stress_label(g_view_obj, "待命 · 按录音键开始"));
     REQUIRE(stress_label(g_view_obj, "00:00:00"));
-    shell_on_swipe(LV_DIR_LEFT, 160, 160, -100, 0);
-    stress_frames(18);
+    /* 1:1 finger-tracking horizontal swipe Recorder Main -> Recorder Settings */
+    stress_sample(indev, 280, 160, true);
+    stress_sample(indev, 160, 160, true);
+    REQUIRE(gesture.kind == DRAG_REC_OPEN && lv_obj_get_x(rec_main_obj) == -120);
+    REQUIRE(gesture.adj && lv_obj_get_x(gesture.adj) == 200);
+    stress_sample(indev, 160, 160, false);
+    stress_frames(24);
     REQUIRE(stress_label(g_view_obj, "录音设置"));
-    REQUIRE(stress_click_label(indev, "96kHz\n24bit"));
-    REQUIRE(stress_click_label(indev, "双份保存"));
     hw_rec_config_t config;
     hw_rec_config_get(&config);
+    REQUIRE(config.sample_rate == 96000 && !config.dual_save);
+    REQUIRE(stress_label(g_view_obj, "仅保存降噪成品 WAV") != NULL);
+    REQUIRE(stress_click_label(indev, "同时保存原始8麦"));
+    REQUIRE(stress_label(g_view_obj, "额外存一份 8 通道无损原声") != NULL);
+    hw_rec_config_get(&config);
     REQUIRE(config.sample_rate == 96000 && config.dual_save);
-    REQUIRE(stress_click_label(indev, "16kHz\n24bit"));
+    REQUIRE(stress_click_label(indev, "16k"));
     hw_rec_config_get(&config);
     REQUIRE(config.sample_rate == 16000);
-    REQUIRE(stress_click_label(indev, "48kHz\n24bit"));
-    shell_on_swipe(LV_DIR_RIGHT, 160, 160, 100, 0);
-    process_pending_action(); stress_frames(18);
+    REQUIRE(stress_click_label(indev, "48k"));
+    hw_rec_config_get(&config);
+    REQUIRE(config.sample_rate == 48000);
+    REQUIRE(stress_click_label(indev, "96k"));
+    hw_rec_config_get(&config);
+    REQUIRE(config.sample_rate == 96000);
+    REQUIRE(stress_click_label(indev, "同时保存原始8麦"));
+    /* 1:1 finger-tracking horizontal swipe Recorder Settings -> Recorder Main */
+    stress_sample(indev, 40, 160, true);
+    stress_sample(indev, 180, 160, true);
+    REQUIRE(gesture.kind == DRAG_REC_CLOSE && lv_obj_get_x(g_view_obj) == 140);
+    REQUIRE(lv_obj_get_x(rec_main_obj) == -180);
+    stress_sample(indev, 180, 160, false);
+    stress_frames(24);
+    REQUIRE(g_view_obj == rec_main_obj && lv_obj_get_x(rec_main_obj) == 0);
     REQUIRE(stress_label(g_view_obj, "待命 · 按录音键开始"));
-    printf("RECORDER READY PASS: no auto-start; swipe settings, native96/16/48 selection and dual-save; return retains standby.\n");
+    printf("RECORDER READY PASS: no auto-start; 1:1 swipe settings, default 96k/48k/16k and clear dual-save copy; return retains standby.\n");
     hw_rec_start();
     lv_obj_t *recorder_page = g_view_obj;
     void *recorder_ctx = g_active_app_ctx;
@@ -2062,7 +2450,7 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(stress_label(g_view_obj, "Debian 13.8 (Trixie)"));
     REQUIRE(stress_swipe(indev, LV_DIR_RIGHT, SHELL_VIEW_APP));
     REQUIRE(stress_click_label(indev, "设备标识符"));
-    REQUIRE(stress_label(g_view_obj, "Wi-Fi MAC") && stress_label(g_view_obj, "蓝牙地址"));
+    REQUIRE(stress_label(g_view_obj, "WLAN MAC") && stress_label(g_view_obj, "蓝牙地址"));
     REQUIRE(stress_label(g_view_obj, "已运行时间") && stress_label(g_view_obj, M3_ICON_BACK) == NULL);
 
     REQUIRE(stress_app("library"));
@@ -2087,13 +2475,29 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(stress_app("settings"));
         hw_wifi_set_enabled(true);
         REQUIRE(stress_click_label(indev, "网络与互联网"));
-        REQUIRE(stress_click_label(indev, "互联网"));
-        REQUIRE(stress_click_label(indev, "Pixel-Hotspot"));
+        REQUIRE(stress_click_label(indev, "WLAN"));
+        REQUIRE(stress_label(g_view_obj, "启用 WLAN") && stress_label(g_view_obj, "当前已连接"));
         if(pass == 0) {
-            lv_obj_t *keyboard = lv_obj_get_child(lv_obj_get_child(g_view_obj, 0), -1);
-            REQUIRE(lv_obj_check_type(keyboard, &lv_keyboard_class));
-            lv_textarea_set_text(lv_keyboard_get_textarea(keyboard), "ab1");
+            REQUIRE(stress_label_count(g_view_obj, "Studio-5G") == 1);
+            REQUIRE(stress_click_label(indev, "Studio-5G"));
+            REQUIRE(stress_label(g_view_obj, "WLAN 详情"));
+            REQUIRE(stress_label(g_view_obj, "极好 (-55 dBm)") && stress_label(g_view_obj, "2.4 GHz"));
+            REQUIRE(stress_label(g_view_obj, "WPA2-PSK") && stress_label(g_view_obj, "DHCP"));
+            REQUIRE(stress_label(g_view_obj, "192.168.1.244") && stress_label(g_view_obj, "192.168.1.1"));
+            REQUIRE(stress_label(g_view_obj, "断开连接") && stress_label(g_view_obj, "忘记网络"));
+            REQUIRE(stress_click_label(indev, "固定设备 MAC"));
+            REQUIRE(stress_label(g_view_obj, "随机 MAC") != NULL);
+            REQUIRE(stress_click_label(indev, "随机 MAC"));
+            REQUIRE(stress_label(g_view_obj, "固定设备 MAC") != NULL);
+            REQUIRE(stress_swipe(indev, LV_DIR_RIGHT, SHELL_VIEW_APP));
+            REQUIRE(stress_click_label(indev, "Pixel-Hotspot"));
+            REQUIRE(stress_click_label(indev, "a"));
+            REQUIRE(stress_click_label(indev, "b"));
+            REQUIRE(stress_click_label(indev, "123"));
+            REQUIRE(stress_click_label(indev, "1"));
             REQUIRE(stress_click_label(indev, "连接"));
+        } else {
+            REQUIRE(stress_click_label(indev, "Sogou-Lab"));
         }
 
         REQUIRE(stress_app("settings"));
@@ -2166,7 +2570,7 @@ static int run_stress_suite(lv_display_t *display)
     shell_clear_notifications();
     process_pending_action();
     push_notification_ex("稳定通知", "保持索引", M3_ICON_MIC, "library", "");
-    const char *usb_labels[] = { NULL, NULL, "稳定通知", "互联网", "USB", "取消" };
+    const char *usb_labels[] = { NULL, NULL, "稳定通知", "WLAN", "USB", "取消" };
     for(int page = 0; page < 6; page++) {
         if(page == 0) stress_nav(SHELL_VIEW_WATCHFACE);
         else if(page == 1) stress_nav(SHELL_VIEW_QUICK_SETTINGS);
@@ -2174,7 +2578,7 @@ static int run_stress_suite(lv_display_t *display)
         else if(page == 3 || page == 4) {
             REQUIRE(stress_app("settings"));
             REQUIRE(stress_click_label(indev, page == 3 ? "网络与互联网" : "已连接的设备"));
-            REQUIRE(stress_click_label(indev, page == 3 ? "互联网" : "USB"));
+            REQUIRE(stress_click_label(indev, page == 3 ? "WLAN" : "USB"));
         } else {
             REQUIRE(stress_app("library"));
             REQUIRE(stress_click_label(indev, M3_ICON_TRASH));
@@ -2202,8 +2606,20 @@ static int run_stress_suite(lv_display_t *display)
     printf("USB PASS: 24 plug/unplug transitions across Watch Face, Quick Settings, "
            "Notifications, Network, USB Settings and Library modal; "
            "held-pointer views/contexts/labels preserved; stable notification indices.\n");
+
+    /* Power-saver sets brightness 1% (raw backlight >= 1) and restores cleanly */
+    hw_set_power_saver(false);
+    hw_snapshot_t ps_before, ps_on;
+    hw_snapshot(&ps_before);
+    hw_set_power_saver(true);
+    hw_snapshot(&ps_on);
+    REQUIRE(ps_on.power_saver_enabled && ps_on.brightness == 1 && hw_screen_test_backlight() >= 1);
+    hw_set_power_saver(false);
+
     stress_nav(SHELL_VIEW_POWER_MENU);
+    unsigned haptics_before_poweroff = hw_test_haptic_count();
     REQUIRE(stress_click_label(indev, "关机"));
+    REQUIRE(hw_test_haptic_count() == haptics_before_poweroff);
     REQUIRE(g_view == SHELL_VIEW_SHUTDOWN);
     REQUIRE(!shutdown_requested);
     lv_obj_t *arc = lv_obj_get_child(g_view_obj, 0);
@@ -2244,10 +2660,53 @@ static int run_stress_suite(lv_display_t *display)
 #undef REQUIRE
 }
 
+static void stop_hung_bootanim(void)
+{
+    pid_t pids[8];
+    int count = 0;
+    DIR *proc = opendir("/proc");
+    if(!proc) return;
+    struct dirent *ent;
+    while((ent = readdir(proc)) != NULL && count < 8) {
+        if(ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        char cpath[64];
+        snprintf(cpath, sizeof(cpath), "/proc/%.16s/comm", ent->d_name);
+        FILE *f = fopen(cpath, "r");
+        if(!f) continue;
+        char comm[32] = "";
+        if(fgets(comm, sizeof(comm), f)) {
+            comm[strcspn(comm, "\r\n")] = 0;
+            if(strcmp(comm, "sogou-bootanim") == 0) {
+                pid_t p = (pid_t)strtol(ent->d_name, NULL, 10);
+                if(p > 1 && p != getpid()) pids[count++] = p;
+            }
+        }
+        fclose(f);
+    }
+    closedir(proc);
+    if(count == 0) return;
+
+    for(int i = 0; i < count; i++) kill(pids[i], SIGTERM);
+    for(int step = 0; step < 30; step++) {
+        if(access(BOOTANIM_DONE_PATH, F_OK) == 0) return;
+        bool any_alive = false;
+        for(int i = 0; i < count; i++) {
+            if(kill(pids[i], 0) == 0) any_alive = true;
+        }
+        if(!any_alive) return;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
+        nanosleep(&ts, NULL);
+    }
+    for(int i = 0; i < count; i++) kill(pids[i], SIGKILL);
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+    nanosleep(&ts, NULL);
+}
+
 int main(int argc, char **argv)
 {
     const char *apps_dir = "/opt/sogou/apps";
-    const char *preview_dir = "/tmp/opencode/sogou-e1-build/ui-previews-v5";
+    const char *preview_dir = getenv("SOGOU_PREVIEW_DIR");
+    if(!preview_dir || !preview_dir[0]) preview_dir = "./build/previews";
 
     for(int i = 1; i < argc; i++) {
         if(strcmp(argv[i], "--smoke-test") == 0) smoke_mode = true;
@@ -2371,12 +2830,17 @@ int main(int argc, char **argv)
         create_marker_atomic(UI_READY_PATH);
 
         if(handoff_active) {
-            /* Wait (10ms poll, 2500ms bounded fallback) for /run/sogou/bootanim.done */
+            /* Keep /dev/fb0 gated until /run/sogou/bootanim.done appears (8000ms bounded wait) */
             uint32_t wait_start = hw_millis();
             while(running && access(BOOTANIM_DONE_PATH, F_OK) != 0 &&
                   (hw_millis() - wait_start < BOOTANIM_WAIT_MAX_MS)) {
                 struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
                 nanosleep(&ts, NULL);
+            }
+            if(running && access(BOOTANIM_DONE_PATH, F_OK) != 0 &&
+               access(BOOTANIM_ACTIVE_PATH, F_OK) == 0) {
+                /* Hung bootanim safeguard: ensure it stops before ungating /dev/fb0 */
+                stop_hung_bootanim();
             }
             if(tty_fd < 0) {
                 tty_fd = open("/dev/tty1", O_RDWR | O_CLOEXEC);

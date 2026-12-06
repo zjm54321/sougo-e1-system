@@ -635,8 +635,8 @@ static void open_identifiers_page(settings_ctx_t *ctx)
     hook_push(&st->hook, ctx, id_tick, st);
 
     lv_obj_t *grp = m3_create_group(col, 296);
-    settings_add_info_row(grp, "Wi-Fi IP",   "--", &st->val_ip);
-    settings_add_info_row(grp, "Wi-Fi MAC",  "--", &st->val_wmac);
+    settings_add_info_row(grp, "WLAN IP",   "--", &st->val_ip);
+    settings_add_info_row(grp, "WLAN MAC",  "--", &st->val_wmac);
     settings_add_info_row(grp, "蓝牙地址",   "--", &st->val_bmac);
     settings_add_info_row(grp, "已运行时间", "--", &st->val_uptime);
     id_sync(st);
