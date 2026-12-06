@@ -1,6 +1,19 @@
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_fbdev.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_fbdev.c
-@@ -25,6 +25,80 @@
+@@ -4,7 +4,12 @@
+  * Author:Mark Yao <mark.yao@rock-chips.com>
+  */
+ 
++#include <linux/of.h>
++
+ #include <drm/drm.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_fb_helper.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_probe_helper.h>
+@@ -25,6 +30,146 @@
  	return drm_gem_mmap_obj(private->fbdev_bo, private->fbdev_bo->size, vma);
  }
  
@@ -78,6 +91,72 @@
 +	drm_modeset_unlock_all(helper->dev);
 +}
 +
++static int rockchip_fbdev_commit_preserved_logo(struct drm_fb_helper *helper)
++{
++	struct drm_device *dev = helper->dev;
++	struct drm_crtc *crtc;
++	bool found = false;
++	int ret = 0;
++
++	if (!of_machine_is_compatible("sogou,e1-rk3308b"))
++		return drm_fb_helper_restore_fbdev_mode_unlocked(helper);
++
++	/*
++	 * The fb-helper set_config path detaches/re-attaches connectors even
++	 * when the mode is unchanged. That forces RGB panel disable (0x28/0x10),
++	 * backlight off and reset, erasing GRAM before its next enable.
++	 * Replace ONLY the loader primary plane, retaining the live CRTC,
++	 * connector and panel state. atomic_begin resyncs the held MCU first.
++	 */
++	drm_modeset_lock_all(dev);
++	drm_for_each_crtc(crtc, dev) {
++		struct drm_plane_state *primary = crtc->primary->state;
++		struct drm_framebuffer *fb = primary->fb;
++		struct drm_atomic_state *state;
++		struct drm_crtc_state *crtc_state;
++
++		if (!crtc->state->active || !fb || !fb->obj[0] ||
++		    to_rockchip_obj(fb->obj[0])->buf_type != ROCKCHIP_GEM_BUF_TYPE_LOGO)
++			continue;
++		found = true;
++		state = drm_atomic_state_alloc(dev);
++		if (!state) {
++			ret = -ENOMEM;
++			break;
++		}
++		state->acquire_ctx = dev->mode_config.acquire_ctx;
++		crtc_state = drm_atomic_get_crtc_state(state, crtc);
++		if (IS_ERR(crtc_state)) {
++			ret = PTR_ERR(crtc_state);
++			goto put_state;
++		}
++		primary = drm_atomic_get_plane_state(state, crtc->primary);
++		if (IS_ERR(primary)) {
++			ret = PTR_ERR(primary);
++			goto put_state;
++		}
++		drm_atomic_set_fb_for_plane(primary, helper->fb);
++		primary->crtc_x = 0;
++		primary->crtc_y = 0;
++		primary->crtc_w = crtc_state->mode.hdisplay;
++		primary->crtc_h = crtc_state->mode.vdisplay;
++		primary->src_x = 0;
++		primary->src_y = 0;
++		primary->src_w = helper->fb->width << 16;
++		primary->src_h = helper->fb->height << 16;
++		ret = drm_atomic_commit(state);
++put_state:
++		drm_atomic_state_put(state);
++		break;
++	}
++	drm_modeset_unlock_all(dev);
++	if (!found) /* Cold boot without a loader logo still needs a modeset. */
++		return drm_fb_helper_restore_fbdev_mode_unlocked(helper);
++	if (!ret)
++		dev_info(dev->dev, "Loader logo -> fb0: plane-only, panel/backlight retained\n");
++	return ret;
++}
++
  static const struct fb_ops rockchip_drm_fbdev_ops = {
  	.owner		= THIS_MODULE,
  	DRM_FB_HELPER_DEFAULT_OPS,
@@ -96,7 +175,7 @@
  	}
  
 +	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE)) {
-+		ret = drm_fb_helper_restore_fbdev_mode_unlocked(helper);
++		ret = rockchip_fbdev_commit_preserved_logo(helper);
 +		if (ret) {
 +			DRM_DEV_ERROR(dev->dev, "Failed to commit preserved fbdev - %d.\n", ret);
 +			drm_fb_helper_unregister_info(helper);
@@ -110,7 +189,7 @@
  err_drm_fb_helper_fini:
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
-@@ -5002,6 +5002,45 @@
+@@ -5002,6 +5002,46 @@
  	synchronize_irq(vop->irq);
  }
  
@@ -132,8 +211,9 @@
 +	    to_rockchip_obj(fb->obj[0])->buf_type == ROCKCHIP_GEM_BUF_TYPE_LOGO)
 +		return;
 +
-+	/* HOLD finishes the in-flight frame. Do not reset the panel, power,
-+	 * backlight or GRAM contents: the copied logo stays visible. */
++	/* atomic_begin runs BEFORE plane registers change. Finish the loader
++	 * frame before bypass; do not latch fb0 prematurely with cfg_done.
++	 * No panel reset, display-off, backlight or GRAM pixel writes here. */
 +	spin_lock_irqsave(&vop->irq_lock, flags);
 +	VOP_CTRL_SET(vop, mcu_hold_mode, 1);
 +	vop_cfg_done(vop);
@@ -156,11 +236,11 @@
  static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
  				  struct drm_atomic_state *state)
  {
-@@ -5024,6 +5063,7 @@
- 	}
- #endif
- 
-+	vop_mcu_resync_loader_gram(crtc, state);
- 	vop_cfg_update(crtc, old_crtc_state);
- 
- 	if (!vop->is_iommu_enabled) {
+@@ -5111,6 +5151,7 @@
+ 	.mode_fixup = vop_crtc_mode_fixup,
+ 	.atomic_check = vop_crtc_atomic_check,
++	.atomic_begin = vop_mcu_resync_loader_gram,
+ 	.atomic_flush = vop_crtc_atomic_flush,
+ 	.atomic_enable = vop_crtc_atomic_enable,
+ 	.atomic_disable = vop_crtc_atomic_disable,
+ };

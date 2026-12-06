@@ -411,18 +411,20 @@ typedef struct {
 static void format_wifi_signal(int dbm, int pct, char *buf, size_t sz)
 {
     const char *tier = "一般";
-    if (dbm != 0) {
+    if (dbm >= -126 && dbm < 0) {
         if (dbm >= -60) tier = "极好";
         else if (dbm >= -72) tier = "良好";
         else if (dbm >= -82) tier = "一般";
         else tier = "较弱";
         snprintf(buf, sz, "%s (%d dBm)", tier, dbm);
-    } else {
+    } else if (pct >= 0 && pct <= 100) {
         if (pct >= 75) tier = "极好";
         else if (pct >= 50) tier = "良好";
         else if (pct >= 25) tier = "一般";
         else tier = "较弱";
         snprintf(buf, sz, "%s (%d%%)", tier, pct);
+    } else {
+        snprintf(buf, sz, "--");
     }
 }
 
@@ -437,7 +439,9 @@ static void format_wifi_freq(int mhz, char *buf, size_t sz)
 
 static const char *mac_mode_label(const char *mode)
 {
-    return (mode && strcmp(mode, "random") == 0) ? "随机 MAC" : "固定设备 MAC";
+    if (mode && strcmp(mode, "random") == 0) return "随机 MAC";
+    if (mode && strcmp(mode, "permanent") == 0) return "固定设备 MAC";
+    return "--";
 }
 
 static lv_obj_t *add_detail_row(lv_obj_t *grp, const char *title,
@@ -465,8 +469,7 @@ static void wifi_detail_refresh(wifi_detail_state_t *dst)
     hw_wifi_detail_t d;
     hw_wifi_get_detail(&d);
     if (d.ssid[0]) snprintf(dst->ssid, sizeof(dst->ssid), "%s", d.ssid);
-    if (d.mac_mode[0]) snprintf(dst->mac_mode, sizeof(dst->mac_mode), "%s", d.mac_mode);
-    else if (!dst->mac_mode[0]) snprintf(dst->mac_mode, sizeof(dst->mac_mode), "permanent");
+    snprintf(dst->mac_mode, sizeof(dst->mac_mode), "%s", d.mac_mode);
 
     char sig_buf[32], freq_buf[24];
     format_wifi_signal(d.signal_dbm, d.signal_pct, sig_buf, sizeof(sig_buf));

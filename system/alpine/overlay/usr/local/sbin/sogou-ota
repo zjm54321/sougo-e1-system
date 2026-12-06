@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""GitHub Releases OTA client for signed RAUC A/B updates."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import urllib.request
+from pathlib import Path
+
+BUILD_PROP = Path("/etc/sogou/build.prop")
+STATUS = Path("/run/sogou/ota_status.json")
+DOWNLOAD = Path("/data/ota/update.raucb")
+USER_AGENT = "SogouE1-OTA/1.0"
+
+
+def build_properties(path: Path = BUILD_PROP) -> dict:
+    """Read Android-like release metadata."""
+    return dict(line.split("=", 1) for line in path.read_text().splitlines()
+                if line and not line.startswith("#") and "=" in line)
+
+
+def current_status(properties: dict, dry_run: bool = False) -> dict:
+    """Describe this build and the running RAUC slot."""
+    slot = None
+    if not dry_run:
+        try:
+            result = subprocess.run(["rauc", "status", "--output-format=json"], check=True,
+                                    capture_output=True, text=True, timeout=10)
+            slot = json.loads(result.stdout).get("booted")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return {"state": "idle", "current_build": properties["ro.sogou.build.id"],
+            "repo": properties["ro.sogou.ota.repo"], "rauc_slot": slot, "progress_pct": 0}
+
+
+def write_status(value: dict, path: Path = STATUS) -> None:
+    """Atomically publish state/progress to the UI."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False) + "\n")
+    temp.replace(path)
+
+
+def open_url(url: str):
+    """Open an HTTPS release API/asset with a bounded network timeout."""
+    if not url.startswith("https://"):
+        raise ValueError("OTA URLs must use HTTPS")
+    return urllib.request.urlopen(
+        urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=15,
+    )
+
+
+def check_release(value: dict) -> dict:
+    """Resolve the latest signed bundle and its optional checksum."""
+    with open_url(f"https://api.github.com/repos/{value['repo']}/releases/latest") as response:
+        release = json.load(response)
+    assets = release.get("assets", [])
+    bundle = next((asset for asset in assets if asset["name"].endswith(".raucb")), None)
+    if bundle is None:
+        raise ValueError("Latest release has no .raucb asset")
+    checksum = next((asset for asset in assets if asset["name"] == bundle["name"] + ".sha256"), None)
+    if checksum is None:
+        checksum = next((asset for asset in assets if asset["name"].endswith(".sha256")), None)
+    tag = release["tag_name"]
+    value.update({"latest_build": tag, "release_notes": release.get("body") or "",
+                  "download_url": bundle["browser_download_url"], "asset_name": bundle["name"],
+                  "size": int(bundle["size"]),
+                  "sha256_url": checksum["browser_download_url"] if checksum else None,
+                  "state": "up_to_date" if tag == value["current_build"] else "available",
+                  "progress_pct": 0})
+    value.pop("error", None)
+    return value
+
+
+def checksum_for(text: str, name: str) -> str:
+    """Select the bundle's digest from a single checksum or sha256sum list."""
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        digest = parts[0]
+        if len(digest) == 64 and all(char in "0123456789abcdefABCDEF" for char in digest):
+            if len(parts) == 1 or Path(parts[-1].lstrip("*")).name == name:
+                return digest.lower()
+    raise ValueError("SHA256 asset does not contain the bundle checksum")
+
+
+def install_release(value: dict, status_path: Path = STATUS, download: Path = DOWNLOAD) -> None:
+    """Download, optionally hash-check, install a signed RAUC bundle, and clean up."""
+    download.parent.mkdir(parents=True, exist_ok=True)
+    partial = download.with_suffix(".raucb.part")
+    value.update(state="downloading", progress_pct=0)
+    write_status(value, status_path)
+    try:
+        digest, received, last_progress = hashlib.sha256(), 0, -1
+        with open_url(value["download_url"]) as response, partial.open("wb") as output:
+            while chunk := response.read(1024 * 1024):
+                output.write(chunk)
+                digest.update(chunk)
+                received += len(chunk)
+                progress = min(85, int(received * 85 / max(1, value["size"])))
+                if progress != last_progress:
+                    value["progress_pct"] = progress
+                    write_status(value, status_path)
+                    last_progress = progress
+        if received != value["size"]:
+            raise ValueError(f"Bundle size mismatch: expected {value['size']}, received {received}")
+        if value.get("sha256_url"):
+            value["state"] = "verifying"
+            write_status(value, status_path)
+            with open_url(value["sha256_url"]) as response:
+                expected = checksum_for(response.read().decode("utf-8"), value["asset_name"])
+            if digest.hexdigest() != expected:
+                raise ValueError("Bundle SHA256 mismatch")
+        partial.replace(download)
+        value.update(state="installing", progress_pct=90)
+        write_status(value, status_path)
+        # stdout is reserved for one JSON result; RAUC diagnostics go to stderr.
+        result = subprocess.run(["rauc", "install", str(download)], capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(f"rauc install failed ({result.returncode}): {result.stderr or result.stdout}")
+        value.update(state="reboot_required", progress_pct=100)
+        write_status(value, status_path)
+    finally:
+        partial.unlink(missing_ok=True)
+        download.unlink(missing_ok=True)
+
+
+def main() -> int:
+    """Run a status, check, or install operation."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", choices=("status", "check", "install"), default="status")
+    parser.add_argument("--dry-run", action="store_true", help="print the operation without network or writes")
+    parser.add_argument("--build-prop", type=Path, default=BUILD_PROP)
+    parser.add_argument("--status-file", type=Path, default=STATUS)
+    args = parser.parse_args()
+    value = {}
+    try:
+        properties = build_properties(args.build_prop)
+        value = current_status(properties, args.dry_run)
+        if args.dry_run:
+            value.update(dry_run=True, command=args.command,
+                         api_url=f"https://api.github.com/repos/{value['repo']}/releases/latest",
+                         download_path=str(DOWNLOAD))
+        elif args.command == "status":
+            if args.status_file.exists():
+                value = json.loads(args.status_file.read_text())
+        else:
+            args.status_file.parent.mkdir(parents=True, exist_ok=True)
+            with args.status_file.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                check_release(value)
+                write_status(value, args.status_file)
+                if args.command == "install" and value["state"] == "available":
+                    install_release(value, args.status_file)
+                    subprocess.run(["/sbin/reboot"], check=True)
+        print(json.dumps(value, ensure_ascii=False))
+        return 0
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        value.update(state="error", error=str(exc))
+        if not args.dry_run and args.command != "status" and not isinstance(exc, BlockingIOError):
+            write_status(value, args.status_file)
+        print(json.dumps(value, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

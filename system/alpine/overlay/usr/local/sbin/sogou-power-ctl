@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in reboot|poweroff|halt) ;; *) exit 2 ;; esac
+trap '' TERM HUP INT
+# A UI child must not be killed with its supervised parent's process group.
+# Hand off before stopping that parent; the independent worker owns shutdown.
+if [ "${SOGOU_SHUTDOWN_WORKER:-0}" != 1 ]; then
+    SOGOU_SHUTDOWN_WORKER=1 setsid /usr/local/sbin/sogou-power-ctl "$1" \
+        </dev/null >/run/sogou-power-ctl.log 2>&1 &
+    exit 0
+fi
+mkdir -p /run/sogou
+exec 9>/run/sogou/shutdown.lock
+flock -n 9 || exit 0
+printf '%s\n' "$1" > /run/sogou/shutdown
+# Bound stubborn service shutdown before requesting svscan's PID-1 finish hook.
+for service in /run/service/*; do
+    [ -d "$service" ] || continue
+    s6-svc -d "$service" || true
+done
+for service in /run/service/*; do
+    [ -d "$service" ] || continue
+    s6-svwait -d -t 3000 "$service" 2>/dev/null || s6-svc -k "$service" || true
+done
+exec s6-svscanctl -t /run/service

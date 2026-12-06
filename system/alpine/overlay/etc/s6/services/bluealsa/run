@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/local/sbin/sogou-wait-dbus /usr/bin/bluealsad -p a2dp-source -p a2dp-sink -p hfp-hf -p hsp-hs

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+/usr/local/sbin/sogou-iwd-migrate
+modprobe rtw88_8723ds
+if [ -f /var/lib/sogou/wifi_enabled ] && [ "$(cat /var/lib/sogou/wifi_enabled)" = 0 ]; then
+    rfkill block wifi
+else
+    rfkill unblock wifi
+fi
+exec /usr/local/sbin/sogou-wait-dbus /usr/libexec/iwd

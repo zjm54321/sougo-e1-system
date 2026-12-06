@@ -8,6 +8,7 @@
 #include <ifaddrs.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <linux/netlink.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -16,9 +17,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -43,6 +48,7 @@
 #define WIFI_CTL_BIN      "/usr/local/sbin/sogou-wifi-ctl"
 #define OTA_BIN           "/usr/local/sbin/sogou-ota"
 #define SSH_ENABLED_PATH  "/var/lib/sogou/ssh_enabled"
+#define SSH_CTL_BIN       "/usr/local/sbin/sogou-ssh-ctl"
 #define MINIMAL_MODE_BIN  "/usr/local/sbin/sogou-mode-switch"
 #define USB_GADGET_BIN    "/usr/local/sbin/sogou-usb-gadget"
 #define REC_DIR_PRIMARY   "/data/recordings"
@@ -88,17 +94,12 @@ static int effect_id = -1;
 static int backlight_max = 255;
 static bool smoke_mode = false;
 static bool sleeping = false;
-static bool wake_touch = false;
+static atomic_bool wake_touch = false;
 static hw_wake_cb_t wake_callback;
 static bool wake_pending, ramp_active, ramp_started;
 static uint32_t ramp_start_ms;
 static unsigned ramp_step, test_haptic_count;
 static int backlight_level;
-static struct {
-    bool down, first, moved;
-    int x, y, first_x, first_y;
-    uint32_t down_ms, first_ms;
-} wake_taps;
 static int brightness_saved = 78;
 static int brightness_before_saver = 78;
 static int desired_volume = 75;
@@ -160,12 +161,14 @@ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t haptic_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t led_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t battery_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t power_stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t audio_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char applied_led_state[32];
 static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t volume_condition = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t led_condition = PTHREAD_COND_INITIALIZER;
-static pthread_t worker, volume_worker, rec_worker, led_worker;
+static pthread_t worker, volume_worker, rec_worker, led_worker, stats_worker;
+static int stats_stop_fd = -1;
 static atomic_bool stopping = false;
 static atomic_bool rec_stop_flag = false;
 static atomic_bool rec_pause_flag = false;
@@ -177,7 +180,6 @@ static bool led_worker_started, led_requested;
 static bool volume_requested = false;
 static unsigned jobs = 0;
 static hw_snapshot_t state;
-static char mixer_control[128] = "";
 typedef struct {
     char bin[96], arg1[64], arg2[96];
     int timeout_ms;
@@ -427,6 +429,41 @@ static int run_shell(const char *script, char *output, size_t size, unsigned tim
 {
     char *argv[] = { "/bin/sh", "-c", (char *)script, NULL };
     return run_command(argv, output, size, timeout);
+}
+
+static bool systemd_running(void)
+{
+    return access("/run/systemd/system", F_OK) == 0;
+}
+
+static int ssh_service_toggle(bool enabled, char *output, size_t size)
+{
+    if(access(SSH_CTL_BIN, X_OK) == 0) {
+        char *argv[] = { SSH_CTL_BIN, enabled ? "enable" : "disable", NULL };
+        return run_command(argv, output, size, 12000);
+    }
+    if(systemd_running()) {
+        char *argv[] = { "/bin/systemctl", enabled ? "enable" : "disable",
+                         "--now", "ssh.service", NULL };
+        return run_command(argv, output, size, 12000);
+    }
+    char *argv[] = { "/usr/bin/s6-svc", enabled ? "-u" : "-d", "/run/service/sshd", NULL };
+    return run_command(argv, output, size, 12000);
+}
+
+static int system_power(hw_power_cmd_t command, char *output, size_t size)
+{
+    if(command == HW_POWER_LOADER) {
+        char *argv[] = { "/sbin/reboot", "loader", NULL };
+        return run_command(argv, output, size, 5000);
+    }
+    if(systemd_running()) {
+        char *argv[] = { "/bin/systemctl", "--no-block",
+                         command == HW_POWER_POWEROFF ? "poweroff" : "reboot", NULL };
+        return run_command(argv, output, size, 5000);
+    }
+    char *argv[] = { command == HW_POWER_POWEROFF ? "/sbin/poweroff" : "/sbin/reboot", NULL };
+    return run_command(argv, output, size, 5000);
 }
 
 /* =========================================================================
@@ -943,12 +980,15 @@ bool hw_battery_cfg_save(const hw_battery_cfg_t *cfg)
 static void prepare_speaker_mixer(void)
 {
     char out[256];
+    pthread_mutex_lock(&mutex);
+    bool audible = desired_volume > 0;
+    pthread_mutex_unlock(&mutex);
     /* Speaker DAPM is enabled at boot; never bypass DAC settling by driving
      * the legacy raw PA GPIO mixer switch around a playback operation. */
     char *c1[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Line Out Playback Switch'", "on,on", NULL };
     char *c2[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Line Out Playback Volume'", "3,3", NULL };
     char *c3[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='DAC HPMIX Playback Volume'", "1,1", NULL }; /* range 0..1 -> hw 1..2 (0 dB) */
-    char *c4[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Headphone Playback Switch'", "on,on", NULL };
+    char *c4[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Headphone Playback Switch'", audible ? "on,on" : "off,off", NULL };
     char *c5[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset", "name='Speaker Switch'", "on", NULL };
     run_command(c1, out, sizeof(out), 1500);
     run_command(c2, out, sizeof(out), 1500);
@@ -957,74 +997,37 @@ static void prepare_speaker_mixer(void)
     run_command(c5, out, sizeof(out), 1500);
 }
 
-static bool find_mixer(void)
-{
-    if(mixer_control[0]) return true;
-    char output[4096];
-    char *argv[] = { "/usr/bin/amixer", "-c", "0", "scontrols", NULL };
-    if(run_command(argv, output, sizeof(output), 2000) != 0) {
-        char *argv2[] = { "/usr/bin/amixer", "scontrols", NULL };
-        if(run_command(argv2, output, sizeof(output), 2000) != 0) return false;
-    }
-    /* CRITICAL: Headphone (31 steps) MUST come before DAC HPMIX (2 steps)! */
-    static const char *preferred[] = {
-        "Headphone", "Master", "Speaker", "Playback", "Line Out", "DAC HPMIX", "DAC", "PCM"
-    };
-    for(size_t k = 0; k < sizeof(preferred) / sizeof(preferred[0]); k++) {
-        char *line = output;
-        while(line && *line) {
-            char *start = strchr(line, '\'');
-            char *end = start ? strchr(start + 1, '\'') : NULL;
-            char *newline = strchr(line, '\n');
-            if(start && end && (!newline || end < newline)) {
-                size_t len = (size_t)(end - start - 1);
-                if(len < sizeof(mixer_control)) {
-                    char name[128];
-                    memcpy(name, start + 1, len);
-                    name[len] = 0;
-                    if(strstr(name, preferred[k]) && !strstr(name, "Switch")) {
-                        char *get[] = { "/usr/bin/amixer", "-c", "0", "sget", name, NULL };
-                        char desc[2048];
-                        if(run_command(get, desc, sizeof(desc), 2000) == 0 && strstr(desc, "pvolume")) {
-                            snprintf(mixer_control, sizeof(mixer_control), "%s", name);
-                            return true;
-                        }
-                    }
-                }
-            }
-            line = newline ? newline + 1 : NULL;
-        }
-    }
-    return false;
-}
-
 static void mixer_volume(bool set)
 {
     char output[2048], value[16];
     pthread_mutex_lock(&mutex);
     int requested = desired_volume;
     pthread_mutex_unlock(&mutex);
-    if(!find_mixer()) {
-        pthread_mutex_lock(&mutex);
-        if(set && requested == desired_volume) state.volume_pending = false;
-        pthread_mutex_unlock(&mutex);
-        return;
-    }
-    snprintf(value, sizeof(value), "%d%%", requested);
-    char *argv[] = { "/usr/bin/amixer", "-c", "0", set ? "sset" : "sget", mixer_control,
-                     set ? value : NULL, (set && requested > 0) ? "unmute" : NULL, NULL };
+    int raw = (clamp_i(requested, 0, 100) * 30 + 50) / 100;
+    snprintf(value, sizeof(value), "%d,%d", raw, raw);
+    char *argv[] = { "/usr/bin/amixer", "-c", "0", set ? "cset" : "cget",
+                     "name='Headphone Playback Volume'", set ? value : NULL, NULL };
     int rc = run_command(argv, output, sizeof(output), 2000);
-    if(rc != 0) {
-        pthread_mutex_lock(&mutex);
-        if(set && requested == desired_volume) state.volume_pending = false;
-        pthread_mutex_unlock(&mutex);
-        return;
+    char *values = strstr(output, ": values=");
+    char *end = NULL;
+    long observed = values ? strtol(values + 9, &end, 10) : -1;
+    bool valid = rc == 0 && values && end != values + 9 &&
+                 (*end == ',' || *end == '\n' || *end == 0) &&
+                 observed >= 0 && observed <= 30;
+    if(set && rc == 0) {
+        char route_output[256];
+        char *sw[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset",
+                       "name='Headphone Playback Switch'", requested > 0 ? "on,on" : "off,off", NULL };
+        char *line[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset",
+                         "name='Line Out Playback Volume'", "3,3", NULL };
+        char *speaker[] = { "/usr/bin/amixer", "-q", "-c", "0", "cset",
+                            "name='Speaker Switch'", "on", NULL };
+        if(run_command(sw, route_output, sizeof(route_output), 1500) != 0) valid = false;
+        if(run_command(line, route_output, sizeof(route_output), 1500) != 0) valid = false;
+        if(run_command(speaker, route_output, sizeof(route_output), 1500) != 0) valid = false;
     }
-    char *percent = strchr(output, '%');
-    if(percent) {
-        char *start = percent;
-        while(start > output && start[-1] >= '0' && start[-1] <= '9') start--;
-        int vol = clamp_i((int)strtol(start, NULL, 10), 0, 100);
+    if(valid) {
+        int vol = ((int)observed * 100 + 15) / 30;
         pthread_mutex_lock(&mutex);
         state.volume = vol;
         if(!set && !state.volume_pending) desired_volume = vol;
@@ -1161,32 +1164,44 @@ static void refresh_bt_mic_state_locked_free(void)
     pthread_mutex_unlock(&mutex);
 }
 
-static bool nmcli_value(const char *output, const char *key, char *out, size_t size)
+static bool json_get_string_list(const char *buf, const char *key, char *out, size_t size)
 {
-    size_t key_len = strlen(key);
-    const char *line = output;
-    while(line && *line) {
-        if(strncmp(line, key, key_len) == 0 && line[key_len] == ':') {
-            const char *value = line + key_len + 1;
-            size_t len = strcspn(value, "\r\n");
-            if(len >= size) len = size - 1;
-            memcpy(out, value, len);
-            out[len] = 0;
-            return true;
-        }
-        line = strchr(line, '\n');
-        if(line) line++;
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
+    const char *p = strstr(buf, pattern);
+    if(!p || size == 0) return false;
+    p += strlen(pattern);
+    while(isspace((unsigned char)*p)) p++;
+    if(*p++ != '[') return false;
+    size_t used = 0;
+    out[0] = 0;
+    for(;;) {
+        while(isspace((unsigned char)*p)) p++;
+        if(*p == ']') return true;
+        if(*p++ != '"') return false;
+        const char *end = strchr(p, '"');
+        if(!end) return false;
+        size_t len = (size_t)(end - p);
+        size_t separator = used ? 2 : 0;
+        if(used + separator + len >= size) return true;
+        if(separator) { out[used++] = ','; out[used++] = ' '; }
+        memcpy(out + used, p, len);
+        used += len;
+        out[used] = 0;
+        p = end + 1;
+        while(isspace((unsigned char)*p)) p++;
+        if(*p == ']') return true;
+        if(*p++ != ',') return false;
     }
-    return false;
 }
 
 /* No rescan is needed to discover a boot-time auto-connection. Query the
- * active NM profile and link on every stats poll, entirely off the UI thread. */
+ * init-agnostic helper's live link JSON entirely off the UI thread. */
 static void poll_wifi(hw_snapshot_t *next, hw_wifi_detail_t *detail, char uuid[40])
 {
     memset(detail, 0, sizeof(*detail));
     detail->signal_dbm = -127;
-    snprintf(detail->mac_mode, sizeof(detail->mac_mode), "permanent");
+    detail->signal_pct = -1;
     snprintf(detail->security, sizeof(detail->security), "未知");
     snprintf(detail->network_type, sizeof(detail->network_type), "未知");
     uuid[0] = 0;
@@ -1195,123 +1210,52 @@ static void poll_wifi(hw_snapshot_t *next, hw_wifi_detail_t *detail, char uuid[4
     next->wifi_ssid[0] = 0;
     snprintf(next->ip, sizeof(next->ip), "未连接");
 
-    struct ifaddrs *addresses = NULL;
-    if(getifaddrs(&addresses) == 0) {
-        for(struct ifaddrs *p = addresses; p; p = p->ifa_next) {
-            if(!p->ifa_addr || p->ifa_addr->sa_family != AF_INET ||
-               strcmp(p->ifa_name, "wlan0") != 0) continue;
-            struct sockaddr_in *addr = (struct sockaddr_in *)p->ifa_addr;
-            inet_ntop(AF_INET, &addr->sin_addr, detail->ip, sizeof(detail->ip));
-            break;
-        }
-        freeifaddrs(addresses);
-    }
-
-    char output[2048] = "", value[192] = "", operstate[32] = "";
+    char output[4096] = "", value[64] = "", operstate[32] = "";
     if(read_text("/sys/class/net/wlan0/operstate", operstate, sizeof(operstate)))
         next->wifi_enabled = strcmp(operstate, "down") != 0;
-    char *dev[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f",
-                   "GENERAL.STATE,GENERAL.CON-UUID,IP4.GATEWAY,IP4.DNS",
-                   "device", "show", "wlan0", NULL };
-    if(run_command(dev, output, sizeof(output), 2000) == 0) {
-        if(nmcli_value(output, "GENERAL.STATE", value, sizeof(value))) {
-            int status = (int)strtol(value, NULL, 10);
-            next->wifi_enabled = status >= 30;
-            detail->connected = status == 100;
-        }
-        nmcli_value(output, "GENERAL.CON-UUID", uuid, 40);
-        if(strcmp(uuid, "--") == 0) uuid[0] = 0;
-        nmcli_value(output, "IP4.GATEWAY", detail->gateway, sizeof(detail->gateway));
-        if(strcmp(detail->gateway, "--") == 0) detail->gateway[0] = 0;
-        for(int i = 1; i <= 4; i++) {
-            char key[24], dns[64];
-            snprintf(key, sizeof(key), "IP4.DNS[%d]", i);
-            if(!nmcli_value(output, key, dns, sizeof(dns))) break;
-            size_t used = strlen(detail->dns);
-            snprintf(detail->dns + used, sizeof(detail->dns) - used,
-                     "%s%.39s", used ? ", " : "", dns);
-        }
-    }
-    if(uuid[0]) {
-        char *profile[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f",
-                            "802-11-wireless.ssid,802-11-wireless.cloned-mac-address,"
-                            "802-11-wireless-security.key-mgmt,ipv4.method",
-                            "connection", "show", "uuid", uuid, NULL };
-        if(run_command(profile, output, sizeof(output), 2000) == 0) {
-            nmcli_value(output, "802-11-wireless.ssid", detail->ssid, sizeof(detail->ssid));
-            if(nmcli_value(output, "802-11-wireless.cloned-mac-address", value, sizeof(value)) &&
-               (strcmp(value, "random") == 0 || strcmp(value, "stable") == 0 ||
-                strcmp(value, "stable-ssid") == 0))
-                snprintf(detail->mac_mode, sizeof(detail->mac_mode), "random");
-            if(nmcli_value(output, "ipv4.method", value, sizeof(value)))
-                snprintf(detail->network_type, sizeof(detail->network_type), "%s",
-                         strcmp(value, "auto") == 0 ? "DHCP" :
-                         strcmp(value, "manual") == 0 ? "静态" : "未知");
-            if(nmcli_value(output, "802-11-wireless-security.key-mgmt", value, sizeof(value))) {
-                const char *security = strcmp(value, "wpa-psk") == 0 ? "WPA2-PSK" :
-                                       strcmp(value, "sae") == 0 ? "WPA3-SAE" :
-                                       strcmp(value, "wpa-eap") == 0 ? "WPA2-EAP" :
-                                       strcmp(value, "owe") == 0 ? "OWE" :
-                                       strcmp(value, "none") == 0 ? "WEP" : "开放";
-                snprintf(detail->security, sizeof(detail->security), "%s", security);
-            }
-        }
-    }
+    char *status[] = { WIFI_CTL_BIN, "status", NULL };
+    if(run_command(status, output, sizeof(output), 5000) != 0) return;
+    json_get_bool(output, "enabled", &next->wifi_enabled);
+    json_get_bool(output, "connected", &detail->connected);
+    json_get_str(output, "ssid", detail->ssid, sizeof(detail->ssid));
+    json_get_str(output, "ip", detail->ip, sizeof(detail->ip));
+    double number;
+    if(json_get_double(output, "signal", &number) && number >= 0 && number <= 100)
+        detail->signal_pct = (int)number;
 
-    /* Debian ships wpa_cli, not iw. Match sogou-wifi-ctl details' live
-     * signal_poll source without spawning its extra NetworkManager queries. */
     if(detail->connected) {
-        char *link[] = { "/usr/sbin/wpa_cli", "-p", "/run/wpa_supplicant",
-                         "-i", "wlan0", "signal_poll", NULL };
-        if(run_command(link, output, sizeof(output), 3500) == 0) {
-            char *save = NULL;
-            for(char *line = strtok_r(output, "\n", &save); line;
-                line = strtok_r(NULL, "\n", &save)) {
-                char *end = NULL;
-                if(strncmp(line, "RSSI=", 5) == 0) {
-                    long signal = strtol(line + 5, &end, 10);
-                    if(end != line + 5 && (*end == 0 || *end == '\r') &&
-                       signal >= -126 && signal <= 0)
-                        detail->signal_dbm = (int)signal;
-                } else if(strncmp(line, "FREQUENCY=", 10) == 0) {
-                    long freq = strtol(line + 10, &end, 10);
-                    if(end != line + 10 && (*end == 0 || *end == '\r') &&
-                       freq > 0 && freq <= 100000)
-                        detail->frequency_mhz = (int)freq;
-                }
+        /* No SSID argument: details must describe the currently active link,
+         * including a disconnect/reconnect that happened after status. */
+        char *details[] = { WIFI_CTL_BIN, "details", NULL };
+        if(run_command(details, output, sizeof(output), 5000) == 0) {
+            json_get_bool(output, "enabled", &next->wifi_enabled);
+            json_get_bool(output, "connected", &detail->connected);
+            detail->ssid[0] = detail->ip[0] = 0;
+            detail->signal_dbm = -127;
+            detail->signal_pct = -1;
+            json_get_str(output, "ssid", detail->ssid, sizeof(detail->ssid));
+            json_get_str(output, "ip", detail->ip, sizeof(detail->ip));
+            json_get_str(output, "profile_uuid", uuid, 40);
+            json_get_str(output, "gateway", detail->gateway, sizeof(detail->gateway));
+            json_get_string_list(output, "dns", detail->dns, sizeof(detail->dns));
+            if(json_get_double(output, "signal", &number) && number >= 0 && number <= 100)
+                detail->signal_pct = (int)number;
+            if(json_get_double(output, "signal_dbm", &number) && number >= -126 && number < 0)
+                detail->signal_dbm = (int)number;
+            if(json_get_double(output, "frequency_mhz", &number) && number > 0 && number <= 100000)
+                detail->frequency_mhz = (int)number;
+            if(json_get_str(output, "security", value, sizeof(value)) && value[0])
+                snprintf(detail->security, sizeof(detail->security), "%.47s",
+                         strcmp(value, "open") == 0 ? "开放" : value);
+            json_get_str(output, "network_type", detail->network_type, sizeof(detail->network_type));
+            if(json_get_str(output, "mac_mode", value, sizeof(value)) ||
+               json_get_str(output, "cloned-mac-address", value, sizeof(value))) {
+                if(strcmp(value, "random") == 0 || strcmp(value, "stable") == 0 ||
+                   strcmp(value, "stable-ssid") == 0)
+                    snprintf(detail->mac_mode, sizeof(detail->mac_mode), "random");
+                else if(strcmp(value, "permanent") == 0)
+                    snprintf(detail->mac_mode, sizeof(detail->mac_mode), "permanent");
             }
-        }
-    }
-    char *aps[] = { "/usr/bin/nmcli", "-t", "--escape", "no", "-f",
-                   "IN-USE,SSID,SIGNAL,FREQ,SECURITY", "device", "wifi", "list",
-                   "ifname", "wlan0", "--rescan", "no", NULL };
-    if(detail->connected && run_command(aps, output, sizeof(output), 2000) == 0) {
-        char *save = NULL;
-        for(char *line = strtok_r(output, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-            if(strncmp(line, "*:", 2) != 0) continue;
-            char *security = strrchr(line, ':');
-            if(!security) continue;
-            *security++ = 0;
-            char *freq = strrchr(line, ':');
-            if(!freq) continue;
-            *freq++ = 0;
-            char *signal = strrchr(line, ':');
-            if(!signal) continue;
-            *signal++ = 0;
-            snprintf(detail->ssid, sizeof(detail->ssid), "%.63s", line + 2);
-            detail->signal_pct = clamp_i((int)strtol(signal, NULL, 10), 0, 100);
-            if(!detail->frequency_mhz)
-                detail->frequency_mhz = (int)strtol(freq, NULL, 10);
-            /* The active profile determines authentication; a mixed WPA2/3
-             * AP advertisement must not turn WPA2-PSK or EAP into WPA3-SAE. */
-            if(strcmp(detail->security, "未知") == 0) {
-                snprintf(detail->security, sizeof(detail->security), "%s",
-                         strstr(security, "WPA3") ? "WPA3-SAE" :
-                         strstr(security, "WPA2") ? "WPA2-PSK" :
-                         strstr(security, "WPA") ? "WPA-PSK" :
-                         strstr(security, "WEP") ? "WEP" : "开放");
-            }
-            break;
         }
     }
     if(detail->signal_dbm != -127)
@@ -1323,13 +1267,16 @@ static void poll_wifi(hw_snapshot_t *next, hw_wifi_detail_t *detail, char uuid[4
         if(detail->ip[0]) snprintf(next->ip, sizeof(next->ip), "%s", detail->ip);
     } else {
         detail->ssid[0] = detail->ip[0] = detail->gateway[0] = detail->dns[0] = 0;
+        detail->signal_dbm = -127;
+        detail->signal_pct = -1;
+        detail->frequency_mhz = 0;
     }
 }
 
-static void update_stats(void)
+static void update_power_stats(void)
 {
-    hw_snapshot_t next;
-    hw_snapshot(&next);
+    pthread_mutex_lock(&power_stats_mutex);
+    hw_snapshot_t next = {0};
 
     next.battery = -1;
     next.usb_online = read_int("/sys/class/power_supply/usb/online", 0) > 0;
@@ -1392,6 +1339,31 @@ static void update_stats(void)
         }
     }
 
+    probe_usb_gadget(next.usb_mode, sizeof(next.usb_mode), next.usb_mode_id, sizeof(next.usb_mode_id));
+
+    pthread_mutex_lock(&mutex);
+    state.battery = next.battery;
+    battery_full_uah = full_uah;
+    battery_empty_seconds = empty_seconds;
+    state.battery_ma = next.battery_ma;
+    state.charging = next.charging;
+    state.usb_online = next.usb_online;
+    state.ac_online = next.ac_online;
+    state.battery_volts = next.battery_volts;
+    snprintf(state.battery_status, sizeof(state.battery_status), "%s", next.battery_status);
+    snprintf(state.usb_mode, sizeof(state.usb_mode), "%s", next.usb_mode);
+    snprintf(state.usb_mode_id, sizeof(state.usb_mode_id), "%s", next.usb_mode_id);
+    state.revision++;
+    pthread_mutex_unlock(&mutex);
+    refresh_charging_led();
+    pthread_mutex_unlock(&power_stats_mutex);
+}
+
+static void update_stats(void)
+{
+    hw_snapshot_t next;
+    hw_snapshot(&next);
+
     next.cpu_mhz = read_int("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", -1000) / 1000;
     next.temperature = -1.0f;
     glob_t tpaths = {0};
@@ -1426,22 +1398,15 @@ static void update_stats(void)
     poll_wifi(&next, &detail, profile_uuid);
 
     probe_bluetooth(&next.bt_present, &next.bt_enabled);
-    probe_usb_gadget(next.usb_mode, sizeof(next.usb_mode), next.usb_mode_id, sizeof(next.usb_mode_id));
     parse_rauc_slot(next.rauc_slot, sizeof(next.rauc_slot));
 
     hw_battery_cfg_t bcfg;
     hw_battery_cfg_load(&bcfg);
 
+    /* Some UDC state transitions only notify sysfs, not the uevent socket. */
+    pthread_mutex_lock(&power_stats_mutex);
+    probe_usb_gadget(next.usb_mode, sizeof(next.usb_mode), next.usb_mode_id, sizeof(next.usb_mode_id));
     pthread_mutex_lock(&mutex);
-    state.battery = next.battery;
-    battery_full_uah = full_uah;
-    battery_empty_seconds = empty_seconds;
-    state.battery_ma = next.battery_ma;
-    state.charging = next.charging;
-    state.usb_online = next.usb_online;
-    state.ac_online = next.ac_online;
-    state.battery_volts = next.battery_volts;
-    snprintf(state.battery_status, sizeof(state.battery_status), "%s", next.battery_status);
     state.temperature = next.temperature;
     state.cpu_mhz = next.cpu_mhz;
     state.ram_total_mib = next.ram_total_mib;
@@ -1469,9 +1434,87 @@ static void update_stats(void)
     snprintf(state.rauc_slot, sizeof(state.rauc_slot), "%s", next.rauc_slot);
     state.revision++;
     pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&power_stats_mutex);
 
     refresh_bt_mic_state_locked_free();
-    refresh_charging_led();
+}
+
+static int open_power_uevents(void)
+{
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if(fd < 0) return -1;
+    struct sockaddr_nl address = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+    if(bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0) return fd;
+    close(fd);
+    return -1;
+}
+
+static bool power_uevent(const char *message, size_t size)
+{
+    while(size) {
+        size_t len = strnlen(message, size);
+        if(len == size) break;
+        if(strcmp(message, "SUBSYSTEM=power_supply") == 0 || strcmp(message, "SUBSYSTEM=udc") == 0)
+            return true;
+        message += len + 1;
+        size -= len + 1;
+    }
+    return false;
+}
+
+static void *stats_main(void *unused)
+{
+    (void)unused;
+    enum { STATS_PERIOD_MS = 5000 };
+    struct pollfd fds[] = {
+        { .fd = stats_stop_fd, .events = POLLIN },
+        { .fd = open_power_uevents(), .events = POLLIN },
+    };
+    if(fds[1].fd < 0) fprintf(stderr, "sogou: power uevents unavailable; using periodic refresh\n");
+    update_power_stats();
+    uint32_t next_stats = hw_millis() + STATS_PERIOD_MS;
+    while(!atomic_load(&stopping)) {
+        int remaining = (int32_t)(next_stats - hw_millis());
+        int rc = poll(fds, 2, remaining > 0 ? remaining : 0);
+        if(rc < 0) {
+            if(errno == EINTR) continue;
+            break;
+        }
+        if(fds[0].revents) break;
+
+        bool refresh_power = false;
+        if(fds[1].revents) {
+            for(;;) {
+                char message[4096];
+                struct sockaddr_nl sender = {0};
+                socklen_t addrlen = sizeof(sender);
+                ssize_t len = recvfrom(fds[1].fd, message, sizeof(message), 0,
+                                       (struct sockaddr *)&sender, &addrlen);
+                if(len >= 0) {
+                    if(sender.nl_pid == 0 && power_uevent(message, (size_t)len))
+                        refresh_power = true;
+                    continue;
+                }
+                if(errno == EINTR) continue;
+                if(errno == ENOBUFS) { refresh_power = true; continue; }
+                if(errno != EAGAIN || (fds[1].revents & (POLLHUP | POLLNVAL))) {
+                    close(fds[1].fd);
+                    fds[1].fd = -1;
+                    refresh_power = true;
+                }
+                break;
+            }
+        }
+        if((int32_t)(hw_millis() - next_stats) >= 0) {
+            next_stats = hw_millis() + STATS_PERIOD_MS;
+            if(fds[1].fd < 0) refresh_power = true;
+            hw_refresh();
+        }
+        // Do not wait for the command worker, which may be blocked in Wi-Fi or Bluetooth.
+        if(refresh_power) update_power_stats();
+    }
+    if(fds[1].fd >= 0) close(fds[1].fd);
+    return NULL;
 }
 
 static void audio_list(void)
@@ -2348,35 +2391,42 @@ static int count_marks_sidecar(const char *wav_path)
     return cnt;
 }
 
-static int cmp_rec_desc(const void *a, const void *b)
-{
-    const hw_recording_item_t *ra = (const hw_recording_item_t *)a;
-    const hw_recording_item_t *rb = (const hw_recording_item_t *)b;
-    return strcmp(rb->filename, ra->filename);
-}
+typedef struct {
+    hw_recording_item_t item;
+    time_t mtime;
+} recording_scan_entry_t;
 
-static int scan_one_dir(const char *dir, hw_recording_item_t *items, int count, int max_items)
+static int scan_one_dir(const char *dir, recording_scan_entry_t *entries, int count, int max_items)
 {
     DIR *d = opendir(dir);
     if(!d) return count;
     struct dirent *ent;
-    while((ent = readdir(d)) != NULL && count < max_items) {
+    while((ent = readdir(d)) != NULL) {
         size_t len = strlen(ent->d_name);
         if(len < 5 || strcasecmp(ent->d_name + len - 4, ".wav") != 0) continue;
-        hw_recording_item_t *it = &items[count];
-        memset(it, 0, sizeof(*it));
+        recording_scan_entry_t candidate = {0};
+        hw_recording_item_t *it = &candidate.item;
         snprintf(it->filename, sizeof(it->filename), "%.127s", ent->d_name);
         snprintf(it->fullpath, sizeof(it->fullpath), "%.120s/%.127s", dir, ent->d_name);
         struct stat st;
-        if(stat(it->fullpath, &st) == 0) {
-            it->size_bytes = (uint32_t)st.st_size;
-            it->duration_sec = wav_duration_sec(it->fullpath, it->size_bytes);
-            struct tm lt;
-            localtime_r(&st.st_mtime, &lt);
-            strftime(it->date_str, sizeof(it->date_str), "%m/%d %H:%M", &lt);
-        }
+        if(stat(it->fullpath, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        candidate.mtime = st.st_mtime;
+        int pos = 0;
+        while(pos < count &&
+              (entries[pos].mtime > candidate.mtime ||
+               (entries[pos].mtime == candidate.mtime &&
+                strcmp(entries[pos].item.filename, it->filename) >= 0))) pos++;
+        if(pos >= max_items) continue;
+        it->size_bytes = (uint32_t)st.st_size;
+        it->duration_sec = wav_duration_sec(it->fullpath, it->size_bytes);
+        struct tm lt;
+        localtime_r(&st.st_mtime, &lt);
+        strftime(it->date_str, sizeof(it->date_str), "%m/%d %H:%M", &lt);
         it->mark_count = count_marks_sidecar(it->fullpath);
-        count++;
+        if(count < max_items) count++;
+        memmove(entries + pos + 1, entries + pos,
+                (size_t)(count - pos - 1) * sizeof(*entries));
+        entries[pos] = candidate;
     }
     closedir(d);
     return count;
@@ -2395,10 +2445,14 @@ int hw_recordings_scan(hw_recording_item_t *items, int max_items)
         memcpy(items, samples, (size_t)n * sizeof(*items));
         return n;
     }
-    int count = 0;
-    count = scan_one_dir(REC_DIR_PRIMARY, items, count, max_items);
-    count = scan_one_dir(REC_DIR_LEGACY, items, count, max_items);
-    if(count > 1) qsort(items, (size_t)count, sizeof(*items), cmp_rec_desc);
+    recording_scan_entry_t *entries = calloc((size_t)max_items, sizeof(*entries));
+    if(!entries) return 0;
+    /* Keep the newest N across both directories, not the first N readdir
+     * happens to return; MIN_* and REC_* share the same mtime ordering. */
+    int count = scan_one_dir(REC_DIR_PRIMARY, entries, 0, max_items);
+    count = scan_one_dir(REC_DIR_LEGACY, entries, count, max_items);
+    for(int i = 0; i < count; i++) items[i] = entries[i].item;
+    free(entries);
     return count;
 }
 
@@ -2659,7 +2713,7 @@ static void run_controls(void)
          * throughout download/verification/install. Use one transient unit. */
         char *ota_argv[] = { "/bin/systemd-run", "--no-block", "--collect",
                              "--unit=sogou-ota-ui", OTA_BIN, cmd.arg1, NULL };
-        int rc = run_command(strcmp(cmd.bin, OTA_BIN) == 0 ? ota_argv : argv,
+        int rc = run_command(strcmp(cmd.bin, OTA_BIN) == 0 && systemd_running() ? ota_argv : argv,
                              output, sizeof(output), (unsigned)cmd.timeout_ms);
         if(strcmp(cmd.bin, USB_GADGET_BIN) == 0) {
             pthread_mutex_lock(&mutex);
@@ -2727,11 +2781,16 @@ static void probe_ssh_service(void)
     bool saved;
     if(read_ssh_preference(&saved)) return;
     char out[128];
-    char *argv[] = { "/bin/systemctl", "is-active", "ssh.service", NULL };
+    bool systemd = systemd_running();
+    char *argv[] = { systemd ? "/bin/systemctl" : "/usr/bin/s6-svstat",
+                     systemd ? "is-active" : "-o", systemd ? "ssh.service" : "up",
+                     systemd ? NULL : "/run/service/sshd", NULL };
     int rc = run_command(argv, out, sizeof(out), 2000);
-    int observed = rc == 0 ? 1 :
+    int observed = systemd ? (rc == 0 ? 1 :
                    strncmp(out, "inactive\n", 9) == 0 ||
-                   strncmp(out, "failed\n", 7) == 0 ? 0 : -1;
+                   strncmp(out, "failed\n", 7) == 0 ? 0 : -1) :
+                   rc != 0 ? -1 : strncmp(out, "true", 4) == 0 ? 1 :
+                   strncmp(out, "false", 5) == 0 ? 0 : -1;
     pthread_mutex_lock(&mutex);
     if(ssh_service_state != observed) {
         ssh_service_state = observed;
@@ -2799,16 +2858,7 @@ static void *worker_main(void *unused)
         }
         if(pending & JOB_SSH) {
             char out[128];
-            int rc = -1;
-            if(access("/usr/local/sbin/sogou-ssh-ctl", X_OK) == 0) {
-                char *argv[] = { "/usr/local/sbin/sogou-ssh-ctl",
-                                 ssh_en ? "enable" : "disable", NULL };
-                rc = run_command(argv, out, sizeof(out), 12000);
-            } else {
-                char *argv[] = { "/bin/systemctl", ssh_en ? "enable" : "disable",
-                                 "--now", "ssh.service", NULL };
-                rc = run_command(argv, out, sizeof(out), 12000);
-            }
+            int rc = ssh_service_toggle(ssh_en, out, sizeof(out));
             if(rc != 0)
                 hw_post_notice("SSH 服务切换失败");
         }
@@ -2857,7 +2907,7 @@ static void *worker_main(void *unused)
                 char *argv[] = { USB_GADGET_BIN, u_mode, NULL };
                 rc = run_command(argv, out, sizeof(out), 8000);
             }
-            update_stats();
+            update_power_stats();
             if(rc == 0) {
                 char msg[96];
                 snprintf(msg, sizeof(msg), "USB 已切换：%s", usb_mode_label_zh(u_mode));
@@ -2888,14 +2938,16 @@ static void *worker_main(void *unused)
         if(pending & JOB_WIFI_TOG) {
             char out[128];
             char *argv[] = { "/usr/bin/nmcli", "radio", "wifi", wifi_en ? "on" : "off", NULL };
-            int rc = run_command(argv, out, sizeof(out), 4000);
+            char *ctl[] = { WIFI_CTL_BIN, "toggle", wifi_en ? "on" : "off", NULL };
+            int rc = run_command(access(WIFI_CTL_BIN, X_OK) == 0 ? ctl : argv, out, sizeof(out), 4000);
             update_stats();
             hw_post_notice(rc == 0 ? (wifi_en ? "WLAN 已开启" : "WLAN 已关闭") : "WLAN 开关不可用");
         }
         if(pending & JOB_BT_TOG) {
             char out[128];
             char *argv[] = { "/usr/sbin/rfkill", bt_en ? "unblock" : "block", "bluetooth", NULL };
-            int rc = run_command(argv, out, sizeof(out), 3000);
+            char *ctl[] = { BT_CTL_BIN, "power", bt_en ? "on" : "off", NULL };
+            int rc = run_command(access(BT_CTL_BIN, X_OK) == 0 ? ctl : argv, out, sizeof(out), 3000);
             if(rc != 0) {
                 char *argv2[] = { "/usr/bin/bluetoothctl", "power", bt_en ? "on" : "off", NULL };
                 rc = run_command(argv2, out, sizeof(out), 3000);
@@ -2911,16 +2963,8 @@ static void *worker_main(void *unused)
                 apply_led_state("sleep");
                 sync();
                 char out[256];
-                if(pcmd == HW_POWER_POWEROFF) {
-                    char *argv[] = { "/bin/systemctl", "--no-block", "poweroff", NULL };
-                    run_command(argv, out, sizeof(out), 5000);
-                } else if(pcmd == HW_POWER_LOADER) {
-                    char *argv[] = { "/sbin/reboot", "loader", NULL };
-                    run_command(argv, out, sizeof(out), 5000);
-                } else {
-                    char *argv[] = { "/bin/systemctl", "--no-block", "reboot", NULL };
-                    run_command(argv, out, sizeof(out), 5000);
-                }
+                if(system_power(pcmd, out, sizeof(out)) != 0)
+                    hw_post_notice("电源操作失败");
             }
         }
     }
@@ -3036,7 +3080,9 @@ int hw_init(bool smoke, hw_key_cb_t callback)
         .charge_limit_pct = 90, .hysteresis_pct = 5, .smooth_charge = true,
         .low_power_pct = 15, .critical_shutdown_pct = 3, .critical_voltage_mv = 3450
     };
-    snprintf(state.os, sizeof(state.os), "Debian 13 (Trixie)");
+    hw_build_info_t build;
+    hw_build_get_info(&build);
+    snprintf(state.os, sizeof(state.os), "%.95s", build.base_system);
     snprintf(state.rauc_slot, sizeof(state.rauc_slot), "槽位 A");
     snprintf(state.usb_mode_id, sizeof(state.usb_mode_id), "charge");
     snprintf(state.usb_mode, sizeof(state.usb_mode), "仅充电 (就绪)");
@@ -3067,20 +3113,6 @@ int hw_init(bool smoke, hw_key_cb_t callback)
     struct utsname sys;
     if(uname(&sys) == 0) snprintf(state.kernel, sizeof(state.kernel), "%.95s", sys.release);
     gethostname(state.hostname, sizeof(state.hostname) - 1);
-
-    FILE *rel = fopen("/etc/os-release", "r");
-    if(rel) {
-        char line[256];
-        while(fgets(line, sizeof(line), rel)) {
-            if(strncmp(line, "PRETTY_NAME=", 12) == 0) {
-                char *val = line + 12;
-                if(*val == '"') val++;
-                val[strcspn(val, "\"\r\n")] = 0;
-                snprintf(state.os, sizeof(state.os), "%.95s", val);
-            }
-        }
-        fclose(rel);
-    }
 
     if(smoke) {
         state.battery = 86;
@@ -3116,7 +3148,6 @@ int hw_init(bool smoke, hw_key_cb_t callback)
             .pairing = false, .phase = "stopped", .device = "MacBook Pro",
             .codec = "mSBC", .stream_rate = 16000
         };
-        snprintf(state.os, sizeof(state.os), "Debian 13 (Trixie)");
         snprintf(state.kernel, sizeof(state.kernel), "6.12.69-sogou-e1");
         snprintf(state.hostname, sizeof(state.hostname), "sogou-e1");
         snprintf(state.ip, sizeof(state.ip), "192.168.1.85");
@@ -3165,6 +3196,17 @@ int hw_init(bool smoke, hw_key_cb_t callback)
     queue_control("/bin/timedatectl", "show", "--property=NTP", 8000);
     if(pthread_create(&volume_worker, NULL, volume_main, NULL) != 0) return -1;
     volume_worker_started = true;
+    stats_stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if(stats_stop_fd < 0) {
+        hw_shutdown();
+        return -1;
+    }
+    if(pthread_create(&stats_worker, NULL, stats_main, NULL) != 0) {
+        close(stats_stop_fd);
+        stats_stop_fd = -1;
+        hw_shutdown();
+        return -1;
+    }
     return 0;
 }
 
@@ -3443,7 +3485,7 @@ bool hw_screen_sleep(bool sleep_now)
     if(!sleep_now && state.suspend_busy) { pthread_mutex_unlock(&mutex); return false; }
     if(sleeping == sleep_now) { pthread_mutex_unlock(&mutex); return true; }
     /* Keep wake dark until the UI-thread ramp has begun; never block LVGL
-     * with sleeps and never vibrate on either wake route. */
+     * with sleeps and never vibrate on POWER wake. */
     bool ok = write_int(BACKLIGHT_DIR "brightness", 0);
     if(!ok) { pthread_mutex_unlock(&mutex); return false; }
     /* Screen-off only darkens the backlight. Kernel deep PM must own the one
@@ -3455,7 +3497,6 @@ bool hw_screen_sleep(bool sleep_now)
     ramp_step = 0;
     wake_pending = !sleep_now;
     if(!sleep_now) state.wake_count++;
-    if(sleep_now) memset(&wake_taps, 0, sizeof(wake_taps));
     state.asleep = sleeping;
     state.revision++;
     led_requested = true;
@@ -3500,6 +3541,9 @@ void hw_screen_tick(uint32_t now_ms)
 
 bool hw_screen_filter_touch(int x, int y, bool down, uint32_t now_ms)
 {
+    (void)x;
+    (void)y;
+    (void)now_ms;
     pthread_mutex_lock(&mutex);
     if(!sleeping) {
         bool consume = wake_touch;
@@ -3508,32 +3552,8 @@ bool hw_screen_filter_touch(int x, int y, bool down, uint32_t now_ms)
         return consume;
     }
     wake_touch = down; /* Consume a contact spanning a POWER wake as well. */
-    bool wake = false;
-    if(down) {
-        if(!wake_taps.down) {
-            wake_taps.down = true;
-            wake_taps.moved = false;
-            wake_taps.x = x; wake_taps.y = y; wake_taps.down_ms = now_ms;
-        } else {
-            int dx = x - wake_taps.x, dy = y - wake_taps.y;
-            if(dx * dx + dy * dy > 144) wake_taps.moved = true;
-        }
-    } else if(wake_taps.down) {
-        wake_taps.down = false;
-        int dx = x - wake_taps.x, dy = y - wake_taps.y;
-        bool tap = !wake_taps.moved && dx * dx + dy * dy <= 144 &&
-                   now_ms - wake_taps.down_ms <= 380u;
-        dx = wake_taps.x - wake_taps.first_x;
-        dy = wake_taps.y - wake_taps.first_y;
-        wake = tap && wake_taps.first && now_ms - wake_taps.first_ms <= 380u &&
-               dx * dx + dy * dy <= 64 * 64;
-        wake_taps.first = tap && !wake;
-        wake_taps.first_ms = wake_taps.down_ms;
-        wake_taps.first_x = wake_taps.x; wake_taps.first_y = wake_taps.y;
-    }
     pthread_mutex_unlock(&mutex);
-    if(wake) hw_screen_sleep(false);
-    return true; /* Neither tap is ever delivered to an underlying widget. */
+    return true; /* Screen-off touch never wakes or reaches an underlying widget. */
 }
 
 void hw_usb_set_test_online(bool online)
@@ -3919,30 +3939,47 @@ void hw_build_get_info(hw_build_info_t *out)
     if(!out) return;
     *out = (hw_build_info_t){ .os_name = SOGOU_OS_NAME, .build_id = SOGOU_BUILD_ID,
         .kernel_ver = "6.12.69-sogou-e1", .serial = "5304061010032971",
-        .base_system = "Debian 13.8 (Trixie)" };
+        .base_system = SOGOU_OS_NAME };
     if(smoke_mode) return;
     struct utsname sys;
     if(uname(&sys) == 0)
         snprintf(out->kernel_ver, sizeof(out->kernel_ver), "%s\n%s", sys.release, sys.version);
-    char debian[64];
-    if(read_text("/etc/debian_version", debian, sizeof(debian)))
-        snprintf(out->base_system, sizeof(out->base_system), "Debian %s (Trixie)", debian);
     FILE *f = fopen("/etc/sogou/build.prop", "r");
-    if(!f) return;
     char line[512];
-    while(fgets(line, sizeof(line), f)) {
+    while(f && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
         char *value = strchr(line, '=');
         if(!value) continue;
         *value++ = 0;
 #define BUILD_PROP(key, field) if(strcmp(line, key) == 0) snprintf(out->field, sizeof(out->field), "%s", value)
         BUILD_PROP("ro.sogou.os", os_name);
+        BUILD_PROP("ro.sogou.base", base_system);
         BUILD_PROP("ro.sogou.build.id", build_id);
         BUILD_PROP("serial", serial);
         BUILD_PROP("ro.sogou.ota.repo", ota_repo);
 #undef BUILD_PROP
     }
-    fclose(f);
+    if(f) fclose(f);
+    char alpine_release[48];
+    if(read_text("/etc/alpine-release", alpine_release, sizeof(alpine_release)) && alpine_release[0]) {
+        snprintf(out->os_name, sizeof(out->os_name), "%s %s", SOGOU_OS_NAME, alpine_release);
+        snprintf(out->base_system, sizeof(out->base_system), "%s (edge, musl)", out->os_name);
+    }
+    f = fopen("/etc/os-release", "r");
+    while(f && fgets(line, sizeof(line), f)) {
+        if(strncmp(line, "PRETTY_NAME=", 12)) continue;
+        char *value = line + 12;
+        value[strcspn(value, "\r\n")] = 0;
+        size_t len = strlen(value);
+        if(len >= 2 && ((*value == '"' && value[len - 1] == '"') ||
+                        (*value == '\'' && value[len - 1] == '\''))) {
+            value[len - 1] = 0;
+            value++;
+        }
+        if(*value) snprintf(out->base_system, sizeof(out->base_system), "%s", value);
+        break;
+    }
+    if(f) fclose(f);
 }
 void hw_identifiers_get(hw_identifiers_t *out)
 {
@@ -4064,6 +4101,14 @@ void hw_shutdown(void)
     pthread_cond_signal(&volume_condition);
     pthread_cond_signal(&led_condition);
     pthread_mutex_unlock(&mutex);
+    if(stats_stop_fd >= 0) {
+        uint64_t wake = 1;
+        ssize_t n;
+        do { n = write(stats_stop_fd, &wake, sizeof(wake)); } while(n < 0 && errno == EINTR);
+        pthread_join(stats_worker, NULL);
+        close(stats_stop_fd);
+        stats_stop_fd = -1;
+    }
     if(rec_worker_started) { pthread_join(rec_worker, NULL); rec_worker_started = false; }
     if(worker_started) { pthread_join(worker, NULL); worker_started = false; }
     if(volume_worker_started) { pthread_join(volume_worker, NULL); volume_worker_started = false; }

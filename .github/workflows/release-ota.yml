@@ -53,13 +53,13 @@ jobs:
             tag=$GITHUB_REF_NAME
             publish=true
           elif [[ $AUTO_TAG == true ]]; then
-            tag=$(bash scripts/version.sh --field next_tag)
+            tag=$(python3 tools/build/version.py --field next_tag)
             [[ $tag =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
             git tag "$tag" "$GITHUB_SHA"
             git push origin "refs/tags/$tag"
             publish=true
           else
-            tag=$(bash scripts/version.sh --field tag)
+            tag=$(python3 tools/build/version.py --field tag)
             publish=false
           fi
           [[ $tag =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
@@ -79,96 +79,55 @@ jobs:
       SOGOU_USE_SYSTEM_TOOLS: '1'
       SOGOU_PROFILE: ${{ matrix.profile }}
       SOGOU_TAG_OVERRIDE: ${{ needs.identity.outputs.tag }}
-      SOGOU_LLVM_VERSION: '23'
-      CROSS_COMPILE: aarch64-linux-gnu-
+      SOGOU_LLVM_VERSION: '23.1.5'
       JOBS: '4'
-      DEBIAN_FRONTEND: noninteractive
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install Ubuntu native Tier-1 and LLVM 23 toolchain
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
-            meson ninja-build debootstrap qemu-user-static binfmt-support \
-            erofs-utils e2fsprogs rauc squashfs-tools device-tree-compiler \
-            bison flex bc libssl-dev libelf-dev python3 python3-pil \
-            python3-pyelftools python3-setuptools python3-numpy python3-scipy lz4 zlib1g-dev libasound2-dev \
-            linux-firmware kmod file patchelf rsync pkg-config curl wget git \
-            openssl xz-utils zstd util-linux autoconf automake libtool gettext \
-            ca-certificates gnupg cpio dosfstools parted libubootenv-tool
-          . /etc/os-release
-          curl --fail --location https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | gpg --dearmor | sudo tee /usr/share/keyrings/llvm.gpg >/dev/null
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm23.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y clang-23 lld-23 llvm-23
-          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
-          # Cross libraries reside on Ubuntu ports; constrain native sources.
-          sudo dpkg --add-architecture arm64
-          sudo sed -i '/^Architectures:/d; /^Types:/a Architectures: amd64' \
-            /etc/apt/sources.list.d/ubuntu.sources
-          for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
-            echo "deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports $suite main universe restricted multiverse"
-          done | sudo tee /etc/apt/sources.list.d/sogou-arm64.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y zlib1g-dev:arm64 libasound2-dev:arm64
+      - name: Install Nix for the locked LLVM 23.1.5 musl environment
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            cores = 4
+            max-jobs = 1
 
       - name: Compute immutable profile identity before generated artifacts
         id: meta
         run: |
           set -euo pipefail
-          version_env=$(bash scripts/version.sh --profile "$SOGOU_PROFILE" --format sh)
-          eval "$version_env"
-          for name in SOGOU_BASE_TAG SOGOU_GIT_HASH SOGOU_PROFILE SOGOU_BUILD_TYPE SOGOU_BUILD_DATE SOGOU_BUILD_ID; do
-            printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
-          done
-          build_date=${SOGOU_BUILD_DATE//-/}
-          printf 'SOGOU_DATE_YYMMDD=%s\n' "${build_date:2}" >> "$GITHUB_ENV"
-          printf 'build_id=%s\n' "$SOGOU_BUILD_ID" >> "$GITHUB_OUTPUT"
-          clang --version
-          ld.lld --version
-          meson --version
+          python3 tools/build/version.py --profile "$SOGOU_PROFILE" --format github-env >> "$GITHUB_ENV"
+          printf 'build_id=%s\n' "$(python3 tools/build/version.py --profile "$SOGOU_PROFILE" --field build_id)" >> "$GITHUB_OUTPUT"
+          nix develop --command bash -euc 'clang --version; ld.lld --version; meson --version'
 
-      - name: Fetch exact BSP sources and verify shell entrypoints
+      - name: Fetch exact BSP sources with Python
         run: |
           set -euo pipefail
-          bash scripts/fetch-sources.sh
-          for script in scripts/*.sh; do bash -n "$script"; done
+          nix develop --command python3 tools/build/fetch_sources.py
 
       - name: Run native LLVM 23 Meson tests
         run: |
           set -euo pipefail
-          meson setup build/host --native-file cross/native-clang23.ini \
+          nix develop --command bash -euc '
+          meson setup build/host --native-file "$SOGOU_MESON_NATIVE_FILE" \
             -Dprofile=debug -Denable_host_tests=true -Denable_asan_ubsan=true
           meson compile -C build/host -j "$JOBS"
           meson test -C build/host --num-processes 1 --print-errorlogs
+          '
 
-      - name: Build Tier-1 packages directly with Meson
+      - name: Build aarch64-linux-musl packages directly with Meson
         run: |
           set -euo pipefail
-          meson setup "build/aarch64-$SOGOU_PROFILE" --cross-file cross/aarch64-linux-clang23.ini \
-            --native-file cross/native-clang23.ini --prefix=/ --libdir=lib -Dprofile="$SOGOU_PROFILE" \
-            -Dbuild_id="$SOGOU_BUILD_ID" -Denable_host_tests=false -Denable_asan_ubsan=false
-          meson compile -C "build/aarch64-$SOGOU_PROFILE" -j "$JOBS"
+          nix develop --command bash -euc '
+          meson setup "build/aarch64-$SOGOU_PROFILE" --cross-file "$SOGOU_MESON_CROSS_FILE" \
+            --native-file "$SOGOU_MESON_NATIVE_FILE" --prefix=/ --libdir=lib -Dprofile="$SOGOU_PROFILE" \
+            -Dbuild_id="$SOGOU_BUILD_ID" -Denable_host_tests=false -Denable_asan_ubsan=false -Denable_firmware=true
+          meson compile -C "build/aarch64-$SOGOU_PROFILE" -j "$JOBS" packages
           meson install -C "build/aarch64-$SOGOU_PROFILE" --destdir "$SOGOU_OUT_DIR" --no-rebuild --strip
+          '
 
-      - name: Build LLVM kernel and legacy GCC U-Boot directly
-        run: |
-          set -euo pipefail
-          bash scripts/build-kernel.sh
-          bash scripts/build-uboot.sh
-          grep -F 'FOCUSED_VERIFICATION=PASS' out/verify-kernel.log
-          strings .work/kernel-out/vmlinux | grep 'Linux version .*clang version 23'
-
-      - name: Build Debian 13 profile
-        run: bash scripts/build-rootfs.sh --profile "$SOGOU_PROFILE"
-
-      - name: Sign and verify OTA with the existing device trust anchor
+      - name: Build Alpine rootfs and full Meson firmware, sign and verify OTA
         env:
           RAUC_SIGNING_KEY_PEM: ${{ secrets.RAUC_SIGNING_KEY_PEM }}
           RAUC_SIGNING_KEY: ${{ github.workspace }}/system/keys/rauc-signing.key.pem
@@ -185,13 +144,17 @@ jobs:
           [[ ! -e $RAUC_SIGNING_KEY && ! -L $RAUC_SIGNING_KEY ]]
           (umask 077; printf '%s\n' "$RAUC_SIGNING_KEY_PEM" > "$RAUC_SIGNING_KEY")
           unset RAUC_SIGNING_KEY_PEM
-          bash scripts/prepare-rauc-keys.sh
-          bash scripts/pack-ab-images.sh --profile "$SOGOU_PROFILE" --ota-only
+          nix develop --command bash -euc '
+          python3 system/alpine/prepare_rauc_keys.py
+          meson compile -C "build/aarch64-$SOGOU_PROFILE" -j "$JOBS" ota
+          grep -F "FOCUSED_VERIFICATION=PASS" out/verify-kernel.log
+          strings .work/kernel-out/vmlinux | grep "Linux version .*clang version 23"
           rauc info --confopt=keyring:check-purpose=codesign \
-            --keyring system/keys/rauc-ca.cert.pem "out/sogou-e1-$SOGOU_BUILD_ID.raucb"
+             --keyring system/keys/rauc-ca.cert.pem "out/sogou-e1-$SOGOU_BUILD_ID.raucb"
           mkdir -p out/release
           cp "out/sogou-e1-$SOGOU_BUILD_ID.raucb" out/release/
           (cd out/release; sha256sum *.raucb > "SHA256SUMS-$SOGOU_PROFILE")
+          '
 
       - name: Remove signer after any failure
         if: always()

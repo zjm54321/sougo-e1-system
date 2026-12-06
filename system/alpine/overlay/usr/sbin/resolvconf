@@ -1,0 +1,13 @@
+#!/bin/sh
+# iwd's resolvconf backend writes only the volatile /run resolver.
+set -eu
+mkdir -p /run/resolvconf
+case "${1:-}" in
+    -a) name=${2:?interface}; name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9_.-'); cat > "/run/resolvconf/$name" ;;
+    -d) name=${2:?interface}; name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9_.-'); rm -f "/run/resolvconf/$name" ;;
+    -u) ;;
+    *) exit 2 ;;
+esac
+cat /run/resolvconf/* 2>/dev/null > /run/resolv.conf.tmp || true
+[ -s /run/resolv.conf.tmp ] || printf 'nameserver 223.5.5.5\nnameserver 1.1.1.1\n' > /run/resolv.conf.tmp
+mv /run/resolv.conf.tmp /run/resolv.conf

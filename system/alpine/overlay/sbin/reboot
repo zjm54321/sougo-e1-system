@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ -p /run/service/.s6-svscan/control ]; then
+    exec /usr/local/sbin/sogou-power-ctl reboot
+fi
+# Minimal Mode is its own PID 1 and has no s6 tree.
+exec /bin/busybox reboot -f

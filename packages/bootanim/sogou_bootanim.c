@@ -7,8 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -202,18 +204,43 @@ int main(int argc, char **argv)
     done = argv[3];
     host_fb = argv[4];
 #else
+    const char *active = "/run/sogou/bootanim.active";
+    const char *lock_path = "/run/sogou/bootanim.lock";
     if (argc != 2) {
         fprintf(stderr, "usage: %s FILE.sba\n", argv[0]);
         return 2;
     }
+    /* Publish ownership before opening either the animation or the framebuffer. */
+    if (mkdir("/run/sogou", 0755) < 0 && errno != EEXIST) {
+        perror("/run/sogou");
+        return 1;
+    }
+    int lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0 || flock(lock_fd, LOCK_EX) < 0) {
+        perror(lock_path);
+        if (lock_fd >= 0) close(lock_fd);
+        return 1;
+    }
+    if (unlink(done) < 0 && errno != ENOENT) {
+        perror(done);
+        close(lock_fd);
+        return 1;
+    }
+    int active_fd = open(active, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (active_fd < 0) {
+        perror(active);
+        close(lock_fd);
+        return 1;
+    }
+    close(active_fd);
 #endif
+    struct screen s = { .fd = -1, .base = MAP_FAILED };
+    int status = 1;
     FILE *sba = fopen(argv[1], "rb");
     if (!sba) {
         perror(argv[1]);
-        return 1;
+        goto out;
     }
-    struct screen s = { .fd = -1, .base = MAP_FAILED };
-    int status = 1;
     if (map_screen(&s, host_fb) < 0) {
         perror(host_fb ? host_fb : "/dev/fb0");
         goto out;
@@ -234,14 +261,20 @@ out:
         munmap(s.base, s.size);
     if (s.fd >= 0)
         close(s.fd);
-    fclose(sba);
+    if (sba)
+        fclose(sba);
     if (status == 0) {
         int marker = open(done, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
         if (marker < 0) {
             perror(done);
-            return 1;
+            status = 1;
+        } else {
+            close(marker);
         }
-        close(marker);
     }
+#ifndef BOOTANIM_HOST_TEST
+    unlink(active);
+    close(lock_fd);
+#endif
     return status;
 }

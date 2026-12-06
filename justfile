@@ -7,76 +7,71 @@ export SOGOU_OUT_DIR := out_dir
 export SOGOU_BUILD_DIR := build_dir
 export JOBS := jobs
 native_file := env("SOGOU_MESON_NATIVE_FILE", "cross/native-clang.ini")
-cross_file := env("SOGOU_MESON_CROSS_FILE", "cross/aarch64-linux-clang.ini")
+cross_file := env("SOGOU_MESON_CROSS_FILE", "cross/aarch64-linux-musl-clang.ini")
 
-alias packages := build-packages
-alias kernel := build-kernel
-alias uboot := build-uboot
-alias rootfs := build-rootfs
-alias ota := pack-ota
+alias build-packages := packages
+alias build-kernel := kernel
+alias build-uboot := uboot
+alias build-rootfs := rootfs
+alias pack-ota := ota
+alias build-all := build
 
-# List the portable two-tier build entry points.
 default:
-    @just --list
+    @python3 tools/build/meson_tree.py --help
 
-# Print automatic firmware metadata for debug or release.
 [group('metadata')]
 version profile="debug":
-    @scripts/version.sh --profile "{{profile}}" --format json
+    @python3 tools/build/version.py --profile "{{profile}}" --format json
 
-# Print the next daily auto-incremented tag.
 [group('metadata')]
 next-tag:
-    @scripts/version.sh --field next_tag
+    @python3 tools/build/version.py --field next_tag
 
-# Fetch only pinned BSP trees into SOGOU_WORK_DIR; Meson fetches C dependencies.
+# Fetch pinned BSP trees; Meson owns the C dependency wraps.
 [group('build')]
 fetch:
-    scripts/fetch-sources.sh
+    python3 tools/build/fetch_sources.py
 
-# Native LLVM 23 build, ASan/UBSan instrumentation, and all host tests.
+[private]
+_setup profile:
+    python3 tools/build/meson_tree.py prepare --build-dir "{{build_dir}}/aarch64-musl-{{profile}}" --jobs "{{jobs}}"
+    meson setup --reconfigure "{{build_dir}}/aarch64-musl-{{profile}}" --native-file "{{native_file}}" --cross-file "{{cross_file}}" --prefix=/ --libdir=lib -Dprofile="{{profile}}" -Dbuild_id= -Denable_host_tests=false -Denable_asan_ubsan=false -Denable_firmware=true
+
 [group('build')]
 test:
-    meson setup --reconfigure "{{build_dir}}/host" --native-file "{{native_file}}" -Dprofile=debug -Dbuild_id= -Denable_host_tests=true -Denable_asan_ubsan=true
+    python3 tools/build/meson_tree.py prepare --build-dir "{{build_dir}}/host" --jobs "{{jobs}}"
+    meson setup --reconfigure "{{build_dir}}/host" --native-file "{{native_file}}" -Dprofile=debug -Dbuild_id= -Denable_host_tests=true -Denable_asan_ubsan=true -Denable_firmware=false
     meson compile -C "{{build_dir}}/host" -j "{{jobs}}"
     meson test -C "{{build_dir}}/host" --num-processes 1 --print-errorlogs
 
-# Cross-build all native packages with LLVM 23/LLD; release uses ThinLTO.
+# LLVM 23.1.5/musl; release uses ThinLTO.
 [group('build')]
-build-packages profile="debug":
-    meson setup --reconfigure "{{build_dir}}/aarch64-{{profile}}" --native-file "{{native_file}}" --cross-file "{{cross_file}}" --prefix=/ --libdir=lib -Dprofile="{{profile}}" -Dbuild_id= -Denable_host_tests=false -Denable_asan_ubsan=false
-    meson compile -C "{{build_dir}}/aarch64-{{profile}}" -j "{{jobs}}"
-    meson install -C "{{build_dir}}/aarch64-{{profile}}" --destdir "{{out_dir}}" --no-rebuild --strip
+packages profile="debug": (_setup profile)
+    meson compile -C "{{build_dir}}/aarch64-musl-{{profile}}" -j "{{jobs}}" packages
+    meson install -C "{{build_dir}}/aarch64-musl-{{profile}}" --destdir "{{out_dir}}" --no-rebuild --strip
 
-# Tier 2: board kernel and modules.
 [group('firmware')]
-build-kernel:
-    scripts/build-kernel.sh
+kernel profile="debug": (_setup profile)
+    meson compile -C "{{build_dir}}/aarch64-musl-{{profile}}" -j "{{jobs}}" kernel
 
-# Tier 2: board U-Boot.
 [group('firmware')]
-build-uboot:
-    scripts/build-uboot.sh
+uboot profile="debug": (_setup profile)
+    meson compile -C "{{build_dir}}/aarch64-musl-{{profile}}" -j "{{jobs}}" uboot
 
-# Build the Debian root filesystem using the staged package tree.
+# Meson stages packages and orders kernel completion before Alpine rootfs.
 [group('firmware')]
-build-rootfs profile="debug":
-    scripts/build-rootfs.sh --profile "{{profile}}"
+rootfs profile="debug": (_setup profile)
+    meson compile -C "{{build_dir}}/aarch64-musl-{{profile}}" -j "{{jobs}}" rootfs
 
-# Pack an OTA-only artifact.
 [group('firmware')]
-pack-ota profile="debug":
-    scripts/pack-ab-images.sh --profile "{{profile}}" --ota-only
+ota profile="debug": (_setup profile)
+    meson compile -C "{{build_dir}}/aarch64-musl-{{profile}}" -j "{{jobs}}" ota
 
-# Build in explicit sequential order, starting from source fetch.
 [group('firmware')]
-build-all profile="debug": fetch (build-packages profile) build-kernel build-uboot (build-rootfs profile) (pack-ota profile)
+build profile="debug": fetch (_setup profile)
+    meson compile -C "{{build_dir}}/aarch64-musl-{{profile}}" -j "{{jobs}}" ota
 
-# Human-facing complete build from pinned source inputs.
-[group('firmware')]
-build profile="debug": (build-all profile)
-
-# Remove only the repository's default build/ and out/ directories.
+# Clean only configured Meson build trees; preserve staged firmware/BSP inputs.
 [group('build')]
 clean:
-    rm -rf --one-file-system -- build out
+    python3 tools/build/meson_tree.py clean --build-dir "{{build_dir}}" --jobs "{{jobs}}"

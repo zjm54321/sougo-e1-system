@@ -1,0 +1,10 @@
+[
+  {"path": "vendor/adb", "url": "https://android.googlesource.com/platform/packages/modules/adb.git", "rev": "78f769e0904c21771cccf6e4e7b239b21800e189", "hash": "sha256-geB1ZaAsIN2haP7OMTGWmqm68UKRxzldRDnC7H3hTXc="},
+  {"path": "vendor/core", "url": "https://android.googlesource.com/platform/system/core.git", "rev": "e9d1fa3705d7fbd0ac1c942bc4c276161bfbfed1", "hash": "sha256-MSWPwAzgS1oWNMNu6JUf3Lbi7bB1jubsQu8/92kPLak="},
+  {"path": "vendor/fmtlib", "url": "https://android.googlesource.com/platform/external/fmtlib.git", "rev": "d50695f04854e474766da7d713bf8242f4ceb4f8", "hash": "sha256-HhtR3IXu/ip48HkEPyLlyl7V31kGGryIux95twxzF2Y="},
+  {"path": "vendor/libbase", "url": "https://android.googlesource.com/platform/system/libbase", "rev": "bdf0f4db82fae78492c92a55d473aacc4e963e79", "hash": "sha256-F/6U0pQrWyx0efolO3ahaERNHucMoY4Mv3VtHCJ86wI="},
+  {"path": "vendor/logging", "url": "https://android.googlesource.com/platform/system/logging.git", "rev": "58dac317ea08b8f275ebd01ce864acab2de30b93", "hash": "sha256-mBoaqr+xgLcHgliWEvjsPG8UEN0CgSOH+KTYKK0iH3g="},
+  {"path": "vendor/third_party/brotli", "url": "https://github.com/google/brotli.git", "rev": "ed738e842d2fbdf2d6459e39267a633c4a9b2f5d", "hash": "sha256-MvceRcle2dSkkucC2PlsCizsIf8iv95d8Xjqew266wc="},
+  {"path": "vendor/third_party/lz4", "url": "https://github.com/lz4/lz4.git", "rev": "ebb370ca83af193212df4dcbadcc5d87bc0de2f0", "hash": "sha256-/dG1n59SKBaEBg72pAWltAtVmJ2cXxlFFhP+klrkTos="},
+  {"path": "vendor/third_party/zstd", "url": "https://github.com/facebook/zstd.git", "rev": "f8745da6ff1ad1e7bab384bd1f9d742439278e99", "hash": "sha256-tNFWIT9ydfozB8dWcmTMuZLCQmQudTFJIkSr0aG7S44="}
+]

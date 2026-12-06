@@ -1,0 +1,196 @@
+--- a/drivers/input/touchscreen/st1232.c
++++ b/drivers/input/touchscreen/st1232.c
+@@ -20,6 +20,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pm_qos.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+ 
+@@ -56,6 +57,8 @@
+ 	struct touchscreen_properties prop;
+ 	struct dev_pm_qos_request low_latency_req;
+ 	struct gpio_desc *reset_gpio;
++	struct regulator *vdd;
++	bool powered;
+ 	const struct st_chip_info *chip_info;
+ 	int read_buf_len;
+ 	u8 *read_buf;
+@@ -197,13 +200,39 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void st1232_ts_power(struct st1232_ts_data *ts, bool poweron)
++static int st1232_ts_power(struct st1232_ts_data *ts, bool poweron)
+ {
++	int error;
++
++	if (poweron == ts->powered)
++		return 0;
++
++	if (poweron && ts->vdd) {
++		error = regulator_enable(ts->vdd);
++		if (error)
++			return error;
++	}
++
+ 	if (ts->reset_gpio)
+ 		gpiod_set_value_cansleep(ts->reset_gpio, !poweron);
++
++	if (!poweron && ts->vdd) {
++		/* Assert reset before cutting the E1 GPIO0_B5 supply switch. */
++		usleep_range(1000, 2000);
++		error = regulator_disable(ts->vdd);
++		if (error) {
++			gpiod_set_value_cansleep(ts->reset_gpio, 0);
++			return error;
++		}
++	}
++	ts->powered = poweron;
++	if (poweron)
++		msleep(20); /* Let reset/calibration finish before any I2C access. */
++
++	return 0;
+ }
+ 
+ static void st1232_ts_power_off(void *data)
+ {
+ 	st1232_ts_power(data, false);
+ }
+@@ -266,8 +296,12 @@
+ 	ts->client = client;
+ 	ts->input_dev = input_dev;
+ 
+-	ts->reset_gpio = devm_gpiod_get_optional(&client->dev, NULL,
++	ts->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset",
+ 						 GPIOD_OUT_HIGH);
++	/* Retain support for old device trees using an unnamed reset GPIO. */
++	if (!ts->reset_gpio)
++		ts->reset_gpio = devm_gpiod_get_optional(&client->dev, NULL,
++							 GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ts->reset_gpio)) {
+ 		error = PTR_ERR(ts->reset_gpio);
+ 		dev_err(&client->dev, "Unable to request GPIO pin: %d.\n",
+@@ -275,7 +309,17 @@
+ 		return error;
+ 	}
+ 
+-	st1232_ts_power(ts, true);
++	ts->vdd = devm_regulator_get_optional(&client->dev, "vdd");
++	if (IS_ERR(ts->vdd)) {
++		error = PTR_ERR(ts->vdd);
++		if (error != -ENODEV)
++			return dev_err_probe(&client->dev, error, "Cannot get vdd\n");
++		ts->vdd = NULL;
++	}
++
++	error = st1232_ts_power(ts, true);
++	if (error)
++		return error;
+ 
+ 	error = devm_add_action_or_reset(&client->dev, st1232_ts_power_off, ts);
+ 	if (error) {
+@@ -344,11 +388,29 @@
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct st1232_ts_data *ts = i2c_get_clientdata(client);
++	int error;
+ 
+ 	disable_irq(client->irq);
+ 
+-	if (!device_may_wakeup(&client->dev))
+-		st1232_ts_power(ts, false);
++	/* No stale contacts or 100 us QoS constraint may survive power loss. */
++	for (unsigned int i = 0; i < ts->chip_info->max_fingers; i++) {
++		input_mt_slot(ts->input_dev, i);
++		input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, false);
++	}
++	input_mt_sync_frame(ts->input_dev);
++	input_sync(ts->input_dev);
++	if (ts->low_latency_req.dev) {
++		dev_pm_qos_remove_request(&ts->low_latency_req);
++		ts->low_latency_req.dev = NULL;
++	}
++
++	if (!device_may_wakeup(&client->dev)) {
++		error = st1232_ts_power(ts, false);
++		if (error) {
++			enable_irq(client->irq);
++			return error;
++		}
++	}
+ 
+ 	return 0;
+ }
+@@ -357,9 +416,18 @@
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct st1232_ts_data *ts = i2c_get_clientdata(client);
++	int error;
+ 
+-	if (!device_may_wakeup(&client->dev))
+-		st1232_ts_power(ts, true);
++	if (!device_may_wakeup(&client->dev)) {
++		error = st1232_ts_power(ts, true);
++		if (error)
++			return error;
++		error = st1232_ts_wait_ready(ts);
++		if (error) {
++			st1232_ts_power(ts, false);
++			return dev_err_probe(dev, error, "Touch not ready after resume\n");
++		}
++	}
+ 
+ 	enable_irq(client->irq);
+ 
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/err.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/sysfs.h>
+ 
+@@ -1007,8 +1008,19 @@
+  */
+ static int mmc_sdio_pre_suspend(struct mmc_host *host)
+ {
++	bool e1_power_cycle = of_machine_is_compatible("sogou,e1-rk3308b") &&
++			     !(host->pm_caps & MMC_PM_KEEP_POWER);
+ 	int i;
+ 
++	/*
++	 * rtw88 requests KEEP_POWER and cannot resume after losing firmware.
++	 * Unregister it before function suspend, while I2C/MMC still work.
++	 * The power sequence asserts WL_REG_ON and drops CLKOUT2; complete()
++	 * will re-enumerate and reprobe the driver with fresh firmware.
++	 */
++	if (e1_power_cycle)
++		goto remove;
++
+ 	for (i = 0; i < host->card->sdio_funcs; i++) {
+ 		struct sdio_func *func = host->card->sdio_func[i];
+ 		if (func && sdio_func_present(func) && func->dev.driver) {
+@@ -1022,7 +1034,7 @@
+ 	return 0;
+ 
+ remove:
+-	if (!mmc_card_is_removable(host)) {
++	if (!mmc_card_is_removable(host) && !e1_power_cycle) {
+ 		dev_warn(mmc_dev(host),
+ 			 "missing suspend/resume ops for non-removable SDIO card\n");
+ 		/* Don't remove a non-removable card - we can't re-detect it. */
+@@ -1036,6 +1048,10 @@
+ 	mmc_power_off(host);
+ 	mmc_release_host(host);
+ 	host->pm_flags = 0;
++	if (e1_power_cycle) {
++		host->rescan_entered = 0; /* non-removable hosts normally scan once */
++		dev_info(mmc_dev(host), "E1 SDIO off in suspend; reprobe on resume\n");
++	}
+ 
+ 	return 0;
+ }

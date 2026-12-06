@@ -7,6 +7,9 @@ LVGL_REPO=https://github.com/lvgl/lvgl.git
 LVGL_REV=933b2352bfec08b231e289546286aa0ef63d5ef8
 UMTPRD_REPO=https://github.com/viveris/uMTP-Responder.git
 UMTPRD_REV=8f20c6f8d47d1057c9793aa23bd0a678d54084e3
+ADBD_REPO=https://github.com/happyme531/standalone-linux-adbd.git
+ADBD_REV=bdb5cdc4b516b3bc71fd2b805bc36190041a9393
+ADBD_NAR_HASH=sha256-kpVK9fLrkQKzXjcZ85VkjCaii3EE+QqfT/ZuyU3hfx0=
 # DSP's existing Nix build uses v0.2 plus this upstream compile fix/model.
 # The source fetcher prepares rnnoise and its hash-pinned model in the work tree.
 RNNOISE_REPO=https://github.com/xiph/rnnoise.git

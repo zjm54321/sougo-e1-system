@@ -15,13 +15,23 @@
  #include <linux/rk_keys.h>
  #include <linux/rtc.h>
  #include <linux/timer.h>
-@@ -163,6 +165,15 @@
+@@ -51,6 +53,9 @@
+ #define BAT_INFO(fmt, args...) pr_info("rk816-bat: "fmt, ##args)
+ 
++/* RK816_CHRG_CTRL_REG1: voltage bits [6:4], separate from enable/current. */
++#define CHRG_VOL_MSK			GENMASK(6, 4)
++
+ /* default param */
+ #define DEFAULT_BAT_RES			135
+ #define DEFAULT_SLP_ENTER_CUR		300
+ #define DEFAULT_SLP_EXIT_CUR		300
+@@ -163,6 +168,15 @@
  	struct power_supply		*bat;
  	struct power_supply		*usb;
  	struct power_supply		*ac;
 +	struct mutex			charge_lock;
 +	struct mutex			input_lock;
-+	int				applied_chrg_en;
++	int				applied_chrg_vol;
 +	int				applied_input_current;
 +	int				charge_control_end_threshold;
 +	bool				smooth_charge;
@@ -31,7 +41,7 @@
  	struct battery_platform_data	*pdata;
  	struct workqueue_struct		*bat_monitor_wq;
  	struct workqueue_struct		*usb_charger_wq;
-@@ -1091,7 +1101,46 @@
+@@ -1091,7 +1105,46 @@
  	POWER_SUPPLY_PROP_CHARGE_FULL,
  	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
  	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
@@ -78,7 +88,7 @@
  
  static int rk816_bat_ac_set_property(struct power_supply *psy,
  				     enum power_supply_property psp,
-@@ -1209,6 +1258,8 @@
+@@ -1209,6 +1262,8 @@
  			val->intval = VIRTUAL_STATUS;
  		if (!rk816_bat_is_input_enabled(di))
  			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
@@ -87,7 +97,7 @@
  		break;
  	case POWER_SUPPLY_PROP_TEMP:
  		val->intval = di->temperature;
-@@ -1224,6 +1275,9 @@
+@@ -1224,6 +1279,9 @@
  		break;
  	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
  		val->intval = rk816_battery_time_to_full(di);
@@ -97,7 +107,7 @@
  		break;
  	default:
  		return -EINVAL;
-@@ -1325,12 +1379,38 @@
+@@ -1325,12 +1383,38 @@
  	return 0;
  }
  
@@ -136,7 +146,7 @@
  };
  
  static const struct power_supply_desc rk816_ac_desc = {
-@@ -1355,7 +1435,10 @@
+@@ -1355,7 +1439,10 @@
  
  static int rk816_bat_init_power_supply(struct rk816_battery *di)
  {
@@ -148,7 +158,7 @@
  
  	di->bat = devm_power_supply_register(di->dev,
  					     &rk816_bat_desc, &psy_cfg);
-@@ -1364,6 +1447,7 @@
+@@ -1364,6 +1451,7 @@
  		return PTR_ERR(di->bat);
  	}
  
@@ -156,7 +166,7 @@
  	di->ac = devm_power_supply_register(di->dev,
  					    &rk816_ac_desc, &psy_cfg);
  	if (IS_ERR(di->ac)) {
-@@ -1553,17 +1637,81 @@
+@@ -1553,17 +1641,93 @@
  static void rk816_bat_set_input_current(struct rk816_battery *di,
  					int input_current)
  {
@@ -172,11 +182,10 @@
 -	usb_ctrl &= ~INPUT_CUR_MSK;
 -	usb_ctrl |= (input_current);
 -	rk816_bat_write(di, RK816_USB_CTRL_REG, usb_ctrl);
-+	/* USB_CTRL_REG powers VCC_SYS even with CHRG_EN=0. Never let a
-+	 * monitor/thermal/charger callback brown out the SoC at the SOC cap. */
++	/* Keep the system input limit independent of battery CV protection. */
 +	if (di->ac_in || di->dc_in || di->usb_cdp)
 +		input_current = max(input_current, INPUT_CUR1500MA);
-+	else if (di->usb_in || di->charge_capped)
++	else if (di->usb_in)
 +		input_current = max(input_current, INPUT_CUR850MA);
 +
 +	/* Also serialize monitor/resume current calibration with charger work.
@@ -193,13 +202,27 @@
 +	mutex_unlock(&di->input_lock);
 +}
 +
-+/* Caller holds charge_lock; cell charging never disconnects VCC_SYS input. */
++/* Caller holds charge_lock; CHRG_EN must stay set for glitch-free USB removal. */
 +static void rk816_bat_charge_protect(struct rk816_battery *di)
 +{
 +	bool external_power = di->usb_in || di->ac_in || di->dc_in;
 +	bool capped = di->charge_capped;
 +	int limit = di->charge_control_end_threshold;
-+	int input_current, chrg_current, chrg_en, ret;
++	int input_current, chrg_current, chrg_voltage, ret;
++
++	/* E1 factory OCV: 80/85/90/95% = 4025/4078/4134/4193mV.
++	 * Select the nearest supported CV above each point; keep CHRG_EN set.
++	 * 96..99% retain 4.20V; only 100% restores the factory 4.35V. */
++	if (limit <= 80)
++		chrg_voltage = CHRG_VOL4050MV;
++	else if (limit <= 85)
++		chrg_voltage = CHRG_VOL4100MV;
++	else if (limit <= 90)
++		chrg_voltage = CHRG_VOL4150MV;
++	else if (limit < 100)
++		chrg_voltage = CHRG_VOL4200MV;
++	else
++		chrg_voltage = di->chrg_vol_sel;
 +
 +	if (!external_power || limit == 100)
 +		capped = false;
@@ -208,17 +231,16 @@
 +	else if (di->dsoc <= limit - 5)
 +		capped = false;
 +
-+	chrg_en = capped ? 0 : CHRG_EN;
-+	if (di->applied_chrg_en != chrg_en) {
-+		ret = regmap_update_bits(di->regmap, RK816_CHRG_CTRL_REG1,
-+					 CHRG_EN, chrg_en);
-+		if (ret)
-+			dev_err_ratelimited(di->dev, "charge protection update failed: %d\n", ret);
-+		else
-+			di->applied_chrg_en = chrg_en;
-+	}
-+	if (di->applied_chrg_en == chrg_en)
-+		WRITE_ONCE(di->charge_capped, capped);
++	/* Keep the power path enabled even while the analog CV loop tapers to
++	 * zero current; unplug must not depend on delayed charger work. */
++	ret = regmap_update_bits(di->regmap, RK816_CHRG_CTRL_REG1,
++				 CHRG_EN | CHRG_VOL_MSK, CHRG_EN | chrg_voltage);
++	if (ret)
++		dev_err_ratelimited(di->dev, "charge protection update failed: %d\n", ret);
++	else
++		WRITE_ONCE(di->applied_chrg_vol, chrg_voltage);
++	WRITE_ONCE(di->charge_capped,
++		   capped && di->applied_chrg_vol == chrg_voltage);
 +
 +	if (!external_power)
 +		return;
@@ -243,7 +265,7 @@
  }
  
  static void rk816_bat_set_chrg_param(struct rk816_battery *di,
-@@ -1573,6 +1711,9 @@
+@@ -1573,6 +1737,9 @@
  	const char *charger_name[] = {"NONE", "NONE USB", "USB", "AC",
  				      "CDP1.5A", "DC", "NONE DC"};
  
@@ -253,7 +275,7 @@
  	switch (charger_type) {
  	case USB_TYPE_UNKNOWN_CHARGER:
  		di->usb_in = 0;
-@@ -1581,9 +1720,6 @@
+@@ -1581,9 +1748,6 @@
  		di->prop_status = POWER_SUPPLY_STATUS_DISCHARGING;
  		rk816_bat_set_chrg_current(di, di->chrg_cur_sel);
  		rk816_bat_set_input_current(di, INPUT_CUR450MA);
@@ -263,7 +285,7 @@
  		break;
  	case USB_TYPE_NONE_CHARGER:
  		di->usb_in = 0;
-@@ -1593,8 +1729,6 @@
+@@ -1593,8 +1757,6 @@
  			rk816_bat_set_chrg_current(di, di->chrg_cur_sel);
  			rk816_bat_set_input_current(di, INPUT_CUR450MA);
  		}
@@ -272,7 +294,7 @@
  		break;
  	case USB_TYPE_USB_CHARGER:
  		di->usb_in = 1;
-@@ -1604,7 +1738,6 @@
+@@ -1604,7 +1766,6 @@
  			rk816_bat_set_chrg_current(di, di->chrg_cur_sel);
  			rk816_bat_set_input_current(di, INPUT_CUR450MA);
  		}
@@ -280,7 +302,7 @@
  		break;
  	case USB_TYPE_CDP_CHARGER:
  		di->usb_in = 1;
-@@ -1614,7 +1747,6 @@
+@@ -1614,7 +1775,6 @@
  			rk816_bat_set_chrg_current(di, di->chrg_cur_sel);
  			rk816_bat_set_input_current(di, INPUT_CUR1500MA);
  		}
@@ -288,7 +310,7 @@
  		break;
  	case USB_TYPE_AC_CHARGER:
  		di->ac_in = 1;
-@@ -1622,14 +1754,12 @@
+@@ -1622,14 +1782,12 @@
  		di->prop_status = POWER_SUPPLY_STATUS_CHARGING;
  		rk816_bat_set_chrg_current(di, di->chrg_cur_sel);
  		rk816_bat_set_input_current(di, di->chrg_cur_input);
@@ -303,7 +325,7 @@
  		break;
  	case DC_TYPE_NONE_CHARGER:
  		di->dc_in = 0;
-@@ -1650,8 +1780,6 @@
+@@ -1650,8 +1808,6 @@
  			rk816_bat_set_input_current(di, INPUT_CUR450MA);
  			di->prop_status = POWER_SUPPLY_STATUS_CHARGING;
  		}
@@ -312,12 +334,12 @@
  		break;
  	default:
  		di->prop_status = POWER_SUPPLY_STATUS_DISCHARGING;
-@@ -1669,6 +1797,14 @@
+@@ -1669,6 +1825,14 @@
  
  	if (di->dsoc == 100 && rk816_bat_chrg_online(di))
  		di->prop_status = POWER_SUPPLY_STATUS_FULL;
 +
-+	/* Includes immediate CHRG_EN restoration on removal of USB, AC or DC. */
++	/* Reapply the CV limit without ever disabling the charger power path. */
 +	rk816_bat_charge_protect(di);
 +	mutex_unlock(&di->charge_lock);
 +	/* Notification may re-enter power-supply callbacks: never under a mutex. */
@@ -327,7 +349,45 @@
  
  	rk816_bat_update_leds(di, di->prop_status);
  }
-@@ -3395,6 +3531,7 @@
+@@ -2123,10 +2287,16 @@
+ static u8 rk816_bat_get_chrg_status(struct rk816_battery *di)
+ {
+ 	u8 status;
+ 
+ 	status = rk816_bat_read(di, RK816_SUP_STS_REG) & CHRG_STATUS_MSK;
++	/* A lowered-CV termination is not a full battery. Do not let the
++	 * finish/age/suspend algorithms reset the coulomb counter to FCC. */
++	if (status == CHARGE_FINISH &&
++	    READ_ONCE(di->charge_control_end_threshold) < 100)
++		return CC_OR_CV;
++
+ 	switch (status) {
+ 	case CHARGE_OFF:
+ 		DBG("CHARGE-OFF ...\n");
+ 		break;
+ 	case DEAD_CHARGE:
+@@ -2945,6 +3115,10 @@
+ 	unsigned long finish_sec, soc_sec;
+ 	int plus_soc, finish_current, rest = 0;
+ 
++	/* A threshold change can leave MODE_FINISH active for one iteration. */
++	if (READ_ONCE(di->charge_control_end_threshold) < 100)
++		return;
++
+ 	/* rsoc */
+ 	if ((di->remain_cap != di->fcc) &&
+ 	    (rk816_bat_get_chrg_status(di) == CHARGE_FINISH)) {
+@@ -3191,6 +3365,9 @@
+ static bool rk816_bat_fake_finish_mode(struct rk816_battery *di)
+ {
++	if (READ_ONCE(di->charge_control_end_threshold) < 100)
++		return false;
++
+ 	if ((di->rsoc == 100) && (rk816_bat_get_chrg_status(di) == CC_OR_CV) &&
+ 	    (abs(di->current_avg) <= 100))
+ 		return true;
+ 	else
+@@ -3395,6 +3572,7 @@
  {
  	u8 status, thermal;
  	static int old_soc = -1;
@@ -335,7 +395,7 @@
  
  	/* check dsoc */
  	if (di->dsoc > 100)
-@@ -3403,15 +3540,18 @@
+@@ -3403,15 +3581,18 @@
  		di->dsoc = 0;
  
  	/* update prop and leds */
@@ -360,7 +420,7 @@
  		return;
  
  	/* report changed dsoc */
-@@ -3419,6 +3559,7 @@
+@@ -3419,6 +3600,7 @@
  	status = rk816_bat_read(di, RK816_SUP_STS_REG);
  	status = (status & CHRG_STATUS_MSK) >> 4;
  	old_soc = di->dsoc;
@@ -368,7 +428,7 @@
  	di->last_dsoc = di->dsoc;
  	power_supply_changed(di->bat);
  	BAT_INFO("changed: dsoc=%d, rsoc=%d, v=%d, ov=%d c=%d, cap=%d, f=%d, st=%s, hotdie=%d\n",
-@@ -3897,7 +4038,7 @@
+@@ -3897,7 +4079,7 @@
  	}
  }
  
@@ -377,7 +437,7 @@
  {
  	struct rk816_battery *di =
  		container_of(work, struct rk816_battery, bat_delay_work.work);
-@@ -3910,6 +4051,19 @@
+@@ -3910,6 +4092,19 @@
  	rk816_bat_update_ocv_table(di);
  	rk816_bat_lowpwr_check(di);
  	rk816_bat_display_smooth(di);
@@ -397,20 +457,20 @@
  	rk816_bat_power_supply_changed(di);
  	rk816_bat_save_data(di);
  	rk816_bat_debug_info(di);
-@@ -4911,6 +5065,12 @@
+@@ -4911,6 +5106,12 @@
  	di->pdev = pdev;
  	di->dev = &pdev->dev;
  	di->regmap = rk816->regmap;
 +	mutex_init(&di->charge_lock);
 +	mutex_init(&di->input_lock);
-+	di->applied_chrg_en = -1;
++	di->applied_chrg_vol = -1;
 +	di->applied_input_current = -1;
 +	di->charge_control_end_threshold = 90;
 +	di->smooth_charge = true;
  	platform_set_drvdata(pdev, di);
  
  	ret = rk816_bat_parse_dt(di);
-@@ -4942,7 +5102,7 @@
+@@ -4942,7 +5143,7 @@
  	wake_lock_init(&di->wake_lock, WAKE_LOCK_SUSPEND, "rk816_bat_lock");
  	di->bat_monitor_wq = alloc_ordered_workqueue("%s",
  			WQ_MEM_RECLAIM | WQ_FREEZABLE, "rk816-bat-monitor-wq");

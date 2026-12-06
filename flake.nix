@@ -1,5 +1,5 @@
 {
-  description = "Sogou E1 Tier-2 LLVM 23 environment and Tier-1 Meson packages";
+  description = "Sogou E1 LLVM 23.1.5 musl packages and Meson firmware environment";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.lvgl = {
     url = "github:lvgl/lvgl/933b2352bfec08b231e289546286aa0ef63d5ef8";
@@ -23,7 +23,7 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
       lib = pkgs.lib;
-      cross = pkgs.pkgsCross.aarch64-multiplatform;
+      cross = pkgs.pkgsCross.aarch64-multiplatform-musl;
       llvm = pkgs.llvmPackages_23;
       python = pkgs.python3.withPackages (p: [ p.pillow p.pyelftools p.setuptools p.numpy p.scipy ]);
       pins = builtins.listToAttrs (map (line:
@@ -35,6 +35,14 @@
         url = pins.RNNOISE_MODEL_URL;
         sha256 = pins.RNNOISE_MODEL_SHA256;
       };
+      adbdSource = pkgs.fetchgit {
+        url = pins.ADBD_REPO;
+        rev = pins.ADBD_REV;
+        hash = pins.ADBD_NAR_HASH;
+      };
+      adbdVendors = map (item: item // { source = pkgs.fetchgit {
+        inherit (item) url rev hash;
+      }; }) (builtins.fromJSON (builtins.readFile ./packages/adbd/vendor.json));
       nixNativeFile = pkgs.writeText "native-nix-clang.ini" ''
         [binaries]
         c = '${llvm.clang}/bin/clang'
@@ -45,9 +53,9 @@
         [built-in options]
         c_link_args = ['-fuse-ld=lld', '--ld-path=${llvm.lld}/bin/ld.lld']
       '';
-      nixCrossFile = pkgs.writeText "aarch64-nix-clang.ini" ''
+      nixCrossFile = pkgs.writeText "aarch64-linux-musl-nix-clang.ini" ''
         [binaries]
-        c = '${cross.llvmPackages_23.stdenv.cc}/bin/aarch64-unknown-linux-gnu-clang'
+        c = '${cross.llvmPackages_23.stdenv.cc}/bin/aarch64-unknown-linux-musl-clang'
         ar = '${llvm.bintools}/bin/ar'
         strip = '${llvm.bintools}/bin/strip'
         pkg-config = '${pkgs.pkg-config}/bin/pkg-config'
@@ -63,35 +71,36 @@
 
         [built-in options]
         c_args = ['-mcpu=cortex-a35', '-isystem', '${cross.zlib.dev}/include', '-isystem', '${cross.alsa-lib.dev}/include']
-        c_link_args = ['-mcpu=cortex-a35', '-fuse-ld=lld', '--ld-path=${llvm.lld}/bin/ld.lld', '-L${cross.zlib.out}/lib', '-L${cross.alsa-lib.out}/lib', '-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1']
+        c_link_args = ['-mcpu=cortex-a35', '-fuse-ld=lld', '--ld-path=${llvm.lld}/bin/ld.lld', '-L${cross.zlib.out}/lib', '-L${cross.alsa-lib.out}/lib', '-Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1', '-Wl,-z,stack-size=2097152']
       '';
       tools = with pkgs; [
         llvm.clang llvm.lld llvm.bintools
         cross.llvmPackages_23.stdenv.cc
-        stdenv.cc cross.stdenv.cc cross.zlib.dev cross.zlib.out
+        stdenv.cc cross.zlib.dev cross.zlib.out
         alsa-lib.dev cross.alsa-lib.dev cross.alsa-lib.out
-        meson ninja just pkg-config python dtc bison flex bc openssl openssl.dev
+        meson ninja cmake just pkg-config python dtc bison flex bc openssl openssl.dev
         # nixpkgs provides U-Boot environment tools via ubootTools, not libubootenv.
         elfutils elfutils.dev gnumake perl e2fsprogs erofs-utils rauc ubootTools
-        patchelf file zstd cpio lz4 debootstrap qemu dosfstools parted git curl
+        patchelf file zstd cpio lz4 apk-tools fakeroot qemu dosfstools parted git curl
         rsync kmod patch squashfsTools autoconf automake libtool gettext
       ];
       crossEnv = ''
-        export SOGOU_AARCH64_CC=${cross.llvmPackages_23.stdenv.cc}/bin/aarch64-unknown-linux-gnu-clang
+        export SOGOU_AARCH64_CC=${cross.llvmPackages_23.stdenv.cc}/bin/aarch64-unknown-linux-musl-clang
+        export SOGOU_AARCH64_CXX=${cross.llvmPackages_23.stdenv.cc}/bin/aarch64-unknown-linux-musl-clang++
         export SOGOU_AARCH64_ZLIB_INC=${cross.zlib.dev}/include
         export SOGOU_AARCH64_ZLIB_LIB=${cross.zlib.out}/lib
         export SOGOU_AARCH64_ALSA_INC=${cross.alsa-lib.dev}/include
         export SOGOU_AARCH64_ALSA_LIB=${cross.alsa-lib.out}/lib
-        export SOGOU_LLVM_VERSION=23
+        export SOGOU_LLVM_VERSION=23.1.5
         export SOGOU_MESON_NATIVE_FILE=${nixNativeFile}
         export SOGOU_MESON_CROSS_FILE=${nixCrossFile}
-        # Portable Debian staging must not inherit Nix store runtime paths.
+        # Portable Alpine staging must not inherit Nix store runtime paths.
         export NIX_DONT_SET_RPATH=1
         export NIX_LDFLAGS=
         export NIX_LDFLAGS_FOR_TARGET=
       '';
       # A sandbox has no Git tag database: use deterministic source-snapshot
-      # metadata. Live rootfs/OTA entrypoints use scripts/version.sh instead.
+      # metadata. Live rootfs/OTA entrypoints use tools/build/version.py instead.
       sourceHash = self.shortRev or self.dirtyShortRev or "unknown";
       sourceDate = builtins.substring 2 6 (self.lastModifiedDate or "19700101000000");
       baseTag = "SE1A.${sourceDate}.001";
@@ -123,12 +132,20 @@
           version = buildId profile;
           src = lib.cleanSource self;
           nativeBuildInputs = [
-            pkgs.meson pkgs.ninja pkgs.pkg-config pkgs.patchelf llvm.clang llvm.lld llvm.bintools python
+            pkgs.meson pkgs.ninja pkgs.cmake pkgs.patch pkgs.pkg-config pkgs.patchelf llvm.clang llvm.lld llvm.bintools python
           ] ++ lib.optionals (!hostTests) [
             cross.llvmPackages_23.stdenv.cc
           ];
           buildInputs = [ targetPkgs.zlib targetPkgs.alsa-lib ];
-          preConfigure = stagedSources;
+          preConfigure = stagedSources + lib.optionalString (!hostTests) ''
+            cp -R ${adbdSource} adbd-source
+            chmod -R u+w adbd-source
+            ${lib.concatMapStringsSep "\n" (item: ''
+              cp -R ${item.source}/. adbd-source/${item.path}/
+            '') adbdVendors}
+            export SOGOU_ADBD_SOURCE="$PWD/adbd-source"
+            export SOGOU_AARCH64_CXX=${cross.llvmPackages_23.stdenv.cc}/bin/aarch64-unknown-linux-musl-clang++
+          '';
           mesonFlags = [
             "--native-file=${nixNativeFile}"
             "-Dwrap_mode=nodownload"
@@ -136,12 +153,24 @@
             "-Dprofile=${profile}"
             "-Denable_host_tests=${lib.boolToString hostTests}"
             "-Denable_asan_ubsan=${lib.boolToString hostTests}"
+            "-Denable_firmware=false"
           ] ++ lib.optional (!hostTests) "--cross-file=${nixCrossFile}";
           doCheck = hostTests;
           enableParallelBuilding = true;
           enableParallelChecking = false;
-          # Keep the native Nix store dependency closure and automatic fixups;
-          # Debian staging uses `meson install --destdir` directly.
+          # Cross artifacts run in Alpine, not the Nix store. Keep Meson's
+          # /opt/sogou/lib RUNPATH and the musl loader; native tests keep fixups.
+          NIX_DONT_SET_RPATH = lib.optionalString (!hostTests) "1";
+          dontPatchELF = !hostTests;
+          postFixup = lib.optionalString (!hostTests) ''
+            # Nix's Meson install hook can append $out/lib for linked sibling
+            # targets. These are device artifacts: retain only their ABI path.
+            while IFS= read -r -d "" artifact; do
+              if ${llvm.bintools}/bin/readelf -h "$artifact" >/dev/null 2>&1; then
+                ${pkgs.patchelf}/bin/patchelf --set-rpath /opt/sogou/lib "$artifact"
+              fi
+            done < <(find "$out" -type f -print0)
+          '';
           passthru.buildId = buildId profile;
           meta.platforms = [ stdenv.hostPlatform.system ];
         };
@@ -163,21 +192,27 @@
         profile = "debug";
         hostTests = true;
       };
-      envCheck = pkgs.runCommand "sogou-build-env-check" { nativeBuildInputs = tools; } ''
+      envCheck = pkgs.runCommand "sogou-build-env-check" {
+        nativeBuildInputs = tools;
+      } ''
         {
           clang --version
-          aarch64-unknown-linux-gnu-clang --version
+          aarch64-unknown-linux-musl-clang --version
           meson --version
         } > "$out"
       '';
     in
+    assert llvm.clang.version == "23.1.5";
+    assert cross.llvmPackages_23.stdenv.cc.version == "23.1.5";
     assert lvgl.rev == pins.LVGL_REV;
     assert rnnoise.rev == pins.RNNOISE_REV;
     assert rnnoiseFix.rev == pins.RNNOISE_FIX_REV;
     assert umtprd.rev == pins.UMTPRD_REV;
     {
       devShells.${system}.default = pkgs.mkShell {
-        packages = tools;
+        # Legacy U-Boot 2017.09 uses GCC; this libc-independent fallback
+        # must not enter the pure musl package derivations.
+        packages = tools ++ [ pkgs.pkgsCross.aarch64-multiplatform.stdenv.cc ];
         shellHook = crossEnv;
       };
       packages.${system} = {

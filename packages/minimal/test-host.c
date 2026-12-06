@@ -75,6 +75,14 @@ static void verify_power(void)
     puts("PASS 1500 ms Power hold, VOL+/VOL- exit choices, and Power cancel");
 }
 
+static void assert_led_value(const char *path, const char *expected)
+{
+    char text[96];
+    FILE *file = fopen(path, "r");
+    assert(file && fgets(text, sizeof text, file) && fclose(file) == 0);
+    assert(strcmp(text, expected) == 0);
+}
+
 static void verify_minimal_hardware(void)
 {
     char expected[512], first[512], second[512];
@@ -106,19 +114,31 @@ static void verify_minimal_hardware(void)
     App led = {.state = RECORDING, .led_mode = LED_UNKNOWN};
     uint64_t deadline = NEVER;
     sync_led(&led, 1000, &deadline);
-    assert(led.led_mode == LED_REC && read_int(LED "/brightness", -1) == 255);
+    assert(led.led_mode == LED_REC_PAT && deadline == NEVER);
+    assert_led_value(LED "/trigger", "pattern\n");
+    assert_led_value(LED "/pattern", "20 900 255 900 20 300\n");
+    assert(unlink(LED "/pattern") == 0);
+    set_led_off(&led);
+    sync_led(&led, 1100, &deadline);
+    assert(led.led_mode == LED_REC_SOLID && read_int(LED "/brightness", -1) == 255);
+    assert_led_value(LED "/trigger", "none\n");
+    led.state = PAUSED;
+    sync_led(&led, 1200, &deadline);
+    assert(led.led_mode == LED_PAUSE_DIM && read_int(LED "/brightness", -1) == 20 && deadline == NEVER);
+
     assert(unlink(LED "/brightness") == 0);
-    set_led_recording(&led, true);
-    assert(led.led_mode == LED_UNKNOWN);
+    led.state = RECORDING;
     sync_led(&led, 2000, &deadline);
     assert(deadline == 2100 && led.led_mode == LED_UNKNOWN);
     FILE *brightness = fopen(LED "/brightness", "w");
     assert(brightness && fclose(brightness) == 0);
     sync_led(&led, 2100, &deadline);
-    assert(led.led_mode == LED_REC && read_int(LED "/brightness", -1) == 255);
+    assert(led.led_mode == LED_REC_SOLID && read_int(LED "/brightness", -1) == 255);
     set_led_off(&led);
     assert(led.led_mode == LED_OFF && read_int(LED "/brightness", -1) == 0);
-    puts("PASS key_led: actual sysfs brightness=255 during recording; failed/deferred registration retries instead of caching success");
+    FILE *pattern = fopen(LED "/pattern", "w");
+    assert(pattern && fclose(pattern) == 0);
+    puts("PASS key_led: recording breathing, solid/dim fallback on missing pattern, failed brightness retries");
 }
 
 static void verify_recording(App *a)
@@ -130,8 +150,6 @@ static void verify_recording(App *a)
     for (size_t i = 0; i < 960 * CHANNELS; ++i)
         assert(memcmp(packed + 3 * i, raw + 4 * i + 1, 3) == 0);
 
-    assert(!strcmp(KEY_LED_PAUSE_PATTERN, "255 120 255 0 0 120 0 0 255 120 255 0 0 650 0 0\n"));
-
     controls_init(&a->control, 1000);
     tap(a, KEY_MODE, 1010, wall);
     assert(a->rec.count == 0 && a->state == IDLE);
@@ -139,34 +157,37 @@ static void verify_recording(App *a)
     assert(a->state == RECORDING && a->rec.fd >= 0 && !a->error && !a->saved);
     assert(!strcmp(a->rec.name, "MIN_20250101_000000.wav"));
 
-    /* Verify key_led stays solid 255 even when screen auto-blanks after 3000 ms during recording. */
+    /* Screen blanking must not restart or turn off the recording pattern. */
     uint64_t end = NEVER;
     a->fb.lit = true;
     sync_led(a, 1100, &end);
-    assert(a->led_mode == LED_REC && led_state(a, 1100, &end) == 255);
+    assert(a->led_mode == LED_REC_PAT && end == NEVER);
     assert(controls_tick(&a->control, a->state, 4200) == NOTHING && !a->control.screen);
     update_screen(a, 4200);
     sync_led(a, 4200, &end);
-    assert(!a->fb.lit && a->led_mode == LED_REC && led_state(a, 4200, &end) == 255);
+    assert(!a->fb.lit && a->led_mode == LED_REC_PAT && end == NEVER);
+    assert_led_value(LED "/pattern", "20 900 255 900 20 300\n");
 
     assert(rec_write(&a->rec, packed, 480));
     tap(a, KEY_MODE, 4300, wall);
     assert(a->rec.count == 1);
     tap(a, KEY_PLAY, 4400, wall);
     assert(a->state == PAUSED && elapsed_ms(&a->rec) == 10);
-    assert(led_state(a, 4400, &end) == 255 && end == 4520);
-    assert(led_state(a, 4520, &end) == 0 && end == 4640);
-    assert(led_state(a, 4640, &end) == 255 && end == 4760);
-    assert(led_state(a, 4760, &end) == 0 && end == 5410);
+    sync_led(a, 4400, &end);
+    assert(a->led_mode == LED_PAUSE_PAT && end == NEVER);
+    assert_led_value(LED "/pattern", "255 120 255 0 0 120 0 0 255 120 255 0 0 650 0 0\n");
     tap(a, KEY_MODE, 4500, wall);
     assert(a->rec.count == 2);
     tap(a, KEY_PLAY, 4600, wall);
     assert(a->state == RECORDING);
+    sync_led(a, 4600, &end);
+    assert(a->led_mode == LED_REC_PAT && end == NEVER);
+    assert_led_value(LED "/pattern", "20 900 255 900 20 300\n");
     assert(rec_write(&a->rec, packed, 960));
     tap(a, KEY_MICMUTE, 4700, wall);
     assert(a->state == IDLE && a->saved && a->rec.fd == -1 && !a->error && elapsed_ms(&a->rec) == 30);
     sync_led(a, 4700, &end);
-    assert(a->led_mode == LED_OFF && led_state(a, 4700, &end) == 0);
+    assert(a->led_mode == LED_OFF && read_int(LED "/brightness", -1) == 0);
 
     int fd = openat(a->rec.dir, a->rec.name, O_RDONLY);
     assert(fd >= 0);
@@ -188,7 +209,7 @@ static void verify_recording(App *a)
     char json[128] = {0};
     assert(read(fd, json, sizeof json - 1) > 0 && close(fd) == 0);
     assert(!strcmp(json, "[{\"id\":1,\"ms\":10},{\"id\":2,\"ms\":10}]\n"));
-    puts("PASS REC/PAUSE/MARK/RESUME/STOP, key_led=255 during screen-off rec, Sony double-blink, exact 8ch PCM & marks");
+    puts("PASS REC/PAUSE/MARK/RESUME/STOP, key_led breathing during screen-off rec, Sony double-blink, exact 8ch PCM & marks");
 }
 
 static void verify_glyphs(void)

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+# Do not add background daemons until the UI's supervisor has launched it.
+while ! s6-svstat -o up /run/service/sogou-m3-ui 2>/dev/null | grep -qx true; do sleep 0.02; done
+while [ ! -e /run/sogou/ui-starting ]; do sleep 0.02; done
+for source in /etc/s6/services/*; do
+    name=${source##*/}
+    [ -e "/run/service/$name" ] || cp -a "$source" "/run/service/$name"
+done
+# Debug's default ADB is independent of USB charge/MTP/UAC2 selection.
+if [ ! -f /var/lib/sogou/usb_adb ]; then
+    if grep -qx 'ro.sogou.build.type=userdebug' /etc/sogou/build.prop; then
+        printf '1\n' > /var/lib/sogou/usb_adb
+    else
+        printf '0\n' > /var/lib/sogou/usb_adb
+    fi
+fi
+s6-svscanctl -a /run/service
+# sshd/down always starts disabled. Policy is applied only after it is supervised.
+while [ ! -p /run/service/sshd/supervise/control ]; do sleep 0.02; done
+/usr/local/sbin/sogou-ssh-ctl apply
+# Online resize is safe after mounting; keep it off the UI critical path.
+if [ ! -e /var/lib/sogou/data-grown ]; then
+    if resize2fs /dev/disk/by-partlabel/data; then touch /var/lib/sogou/data-grown; fi
+fi

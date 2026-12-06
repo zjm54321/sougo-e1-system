@@ -1,12 +1,13 @@
 # Debian 13 v3 A/B factory flash and OTA
 
-After the modular UI build finishes, run:
+After configuring the signing keys, build the release OTA and pack the factory images:
 
 ```sh
-bash scripts/pack-ab-images.sh --build-rootfs
+nix develop --command just ota release
+SOGOU_STOCK_OEM=/path/to/oem.img nix develop --command python3 system/alpine/pack_ota.py --profile release
 ```
 
-This clean-builds Debian, installs the UI executable, shared library and `apps/`,
+Meson builds Alpine, installs the UI executable, shared library and `apps/`,
 then packs A/B images, signs the bundle and generates the hash-pinned flash plan.
 Outputs in repo-relative `out/` (or `$SOGOU_OUT_DIR`) include `rootfs_a.img`,
 `uboot_env.img`, `sogou-e1-<build-id>.raucb`, and

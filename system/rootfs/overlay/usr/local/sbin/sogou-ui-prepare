@@ -1,9 +1,0 @@
-#!/bin/sh
-set -eu
-if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
-    printf '0\n' > /sys/class/graphics/fbcon/cursor_blink || true
-fi
-dmesg -n 1 2>/dev/null || true
-# Apply kernel battery policy and ALSA mixer baseline synchronously so systemd
-# does not kill a background child on ExecStartPre exit (takes ~30 ms).
-/usr/local/sbin/sogou-audio-init

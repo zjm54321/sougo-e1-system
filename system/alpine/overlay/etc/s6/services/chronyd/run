@@ -1,0 +1,2 @@
+#!/bin/sh
+exec chronyd -d -f /etc/chrony/chrony.conf

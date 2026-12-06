@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+modprobe zram
+comp=/sys/block/zram0/comp_algorithm
+read -r algorithms < "$comp"
+supported=$(printf '%s' "$algorithms" | tr -d '[]')
+for algo in zstd lz4 lzo-rle lzo; do
+    case " $algorithms " in *" [$algo] "*) break ;; esac
+    case " $supported " in
+        *" $algo "*) printf '%s\n' "$algo" > "$comp"; break ;;
+    esac
+done
+printf '67108864\n' > /sys/block/zram0/disksize
+mkswap /dev/zram0
+swapon -p 100 /dev/zram0
+exec sleep 2147483647

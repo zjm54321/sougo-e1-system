@@ -1,0 +1,325 @@
+#!/bin/sh
+set -eu
+gadget=/sys/kernel/config/usb_gadget/sogou-e1
+run=/run/sogou
+state=${SOGOU_USB_STATE_DIR:-/var/lib/sogou}
+dry_run=0
+if [ "${1:-}" = --dry-run ]; then dry_run=1; shift; fi
+command=${1:-apply}
+shift "$(( $# > 0 ? 1 : 0 ))"
+log=/run/sogou-usb-gadget.log
+uac2_feeder=/usr/local/sbin/sogou-uac2-feeder
+uac2_pidfile=$run/uac2-feeder.pid
+mode=$(cat "$state/usb_function" 2>/dev/null || printf charge)
+adb_enabled=$(cat "$state/usb_adb" 2>/dev/null || printf 0)
+case "$command" in
+    set-function) mode=${1:-}; [ "$#" -eq 1 ] || exit 2 ;;
+    set-adb)
+        [ "$#" -eq 1 ] || exit 2
+        case "$1" in 0|off) adb_enabled=0 ;; 1|on) adb_enabled=1 ;; *) exit 2 ;; esac ;;
+    apply|start|status|stop) [ "$#" -eq 0 ] || exit 2 ;;
+    charge-only) mode=charge ;;
+    composite) mode=mtp; adb_enabled=1 ;;
+    uac2-hid) mode=audio ;;
+    charge|mtp|audio) mode=$command ;;
+    *) echo "Usage: $0 [--dry-run] [set-function charge|mtp|audio | set-adb 0|1|on|off | apply | status | stop]" >&2; exit 2 ;;
+esac
+case "$mode" in charge|mtp|audio) ;; *) echo "Invalid stored USB function: $mode" >&2; exit 2 ;; esac
+case "$adb_enabled" in 0|1) ;; *) echo "Invalid stored USB ADB setting" >&2; exit 2 ;; esac
+planned_fns=
+[ "$mode" != mtp ] || planned_fns=ffs.mtp
+[ "$mode" != audio ] || planned_fns=uac2.usb0
+[ "$adb_enabled" = 0 ] || planned_fns="${planned_fns:+$planned_fns,}ffs.adb"
+if [ "$dry_run" = 1 ]; then
+    fn_json=$(printf '%s' "$planned_fns" | sed -e 's/[^,][^,]*/"&"/g')
+    printf '{"dry_run":true,"function":"%s","adb":%s,"functions":[%s],"persist_before_configfs":true}\n' \
+        "$mode" "$([ "$adb_enabled" = 1 ] && printf true || printf false)" "$fn_json"
+    exit 0
+fi
+
+mkdir -p "$run" "$state"
+exec 9>"$run/usb_gadget.lock"
+flock -x 9
+# Persist before any UDC/configfs operation, including when no cable is attached.
+# Re-read under the lock so independent function/ADB changes cannot overwrite
+# each other with an old snapshot.
+case "$command" in
+    set-function|charge-only|charge|mtp|audio|uac2-hid)
+        adb_enabled=$(cat "$state/usb_adb" 2>/dev/null || printf 0) ;;
+    set-adb)
+        mode=$(cat "$state/usb_function" 2>/dev/null || printf charge) ;;
+    apply|start|status|stop)
+        mode=$(cat "$state/usb_function" 2>/dev/null || printf charge)
+        adb_enabled=$(cat "$state/usb_adb" 2>/dev/null || printf 0) ;;
+esac
+case "$mode:$adb_enabled" in charge:0|charge:1|mtp:0|mtp:1|audio:0|audio:1) ;; *) exit 2 ;; esac
+if [ "$command" != stop ] && [ "$command" != status ]; then
+    printf '%s\n' "$mode" > "$state/usb_function.tmp"
+    mv -f "$state/usb_function.tmp" "$state/usb_function"
+    printf '%s\n' "$adb_enabled" > "$state/usb_adb.tmp"
+    mv -f "$state/usb_adb.tmp" "$state/usb_adb"
+fi
+if [ "$command" = status ]; then
+    python3 - "$run/usb_mode.json" "$gadget/UDC" <<'PY'
+import json
+import sys
+from pathlib import Path
+value = json.loads(Path(sys.argv[1]).read_text())
+udc = Path(sys.argv[2]).read_text().strip() if Path(sys.argv[2]).exists() else ""
+value["udc_state"] = (Path("/sys/class/udc") / udc / "state").read_text().strip() if udc else "unbound"
+if value["udc_state"] not in {"configured", "not attached", "suspended", "unbound"}:
+    value["udc_state"] = "not attached"
+temp = Path(sys.argv[1] + ".tmp")
+temp.write_text(json.dumps(value) + "\n")
+temp.replace(sys.argv[1])
+print(json.dumps(value))
+PY
+    exit 0
+fi
+exec >>"$log" 2>&1
+echo "[$(date '+%F %T')] sogou-usb-gadget mode=$mode"
+
+publish_mode() {
+    active_mode=$1
+    active_fns=$2
+    printf '%s\n' "$active_mode" > "$run/usb_mode"
+    printf '%s\n' "$active_fns" > "$run/usb_functions"
+    # Both mode names and function names come from fixed configfs names below.
+    fn_json=$(printf '%s' "$active_fns" | sed -e 's/[^,][^,]*/"&"/g')
+    udc_name=$(cat "$gadget/UDC" 2>/dev/null || true)
+    udc_state=unbound
+    [ -z "$udc_name" ] || udc_state=$(cat "/sys/class/udc/$udc_name/state" 2>/dev/null || printf 'not attached')
+    case "$udc_state" in configured|'not attached'|suspended|unbound) ;; *) udc_state='not attached' ;; esac
+    printf '{"function":"%s","adb":%s,"functions":[%s],"udc_state":"%s"}\n' \
+        "$mode" "$([ "$adb_enabled" = 1 ] && printf true || printf false)" "$fn_json" "$udc_state" > "$run/usb_mode.json.tmp"
+    mv -f "$run/usb_mode.json.tmp" "$run/usb_mode.json"
+}
+
+stop_ffs() {
+    ffs_name=$1
+    pidfile=/run/sogou-usb-$ffs_name.pid
+    if [ -r "$pidfile" ]; then
+        kill "$(cat "$pidfile")" 2>/dev/null || true
+        n=0
+        while kill -0 "$(cat "$pidfile")" 2>/dev/null && [ "$n" -lt 30 ]; do
+            sleep 0.1
+            n=$((n + 1))
+        done
+        kill -KILL "$(cat "$pidfile")" 2>/dev/null || true
+        rm -f "$pidfile"
+    fi
+    if mountpoint -q "/dev/usb-ffs/$ffs_name" 2>/dev/null; then
+        umount "/dev/usb-ffs/$ffs_name" || umount -l "/dev/usb-ffs/$ffs_name"
+    fi
+    if [ "$ffs_name" = mtp ] && [ -r "$run/mtp-sync.pid" ]; then
+        kill "$(cat "$run/mtp-sync.pid")" 2>/dev/null || true
+        rm -f "$run/mtp-sync.pid"
+        /usr/local/sbin/sogou-mtp-sync || true
+    fi
+}
+
+start_uac2_feeder() {
+    # The supervisor and its pipe share a private process group; never inherit
+    # the configuration lock into the long-running feeder.
+    setsid "$uac2_feeder" 9>&- </dev/null &
+    feeder_pid=$!
+    n=0
+    while [ "$n" -lt 10 ] && kill -0 "$feeder_pid" 2>/dev/null; do
+        if [ -s "$uac2_pidfile" ] && [ "$(cat "$uac2_pidfile")" = "$feeder_pid" ]; then
+            return 0
+        fi
+        sleep 0.1
+        n=$((n + 1))
+    done
+    kill -TERM "$feeder_pid" 2>/dev/null || true
+    echo "ERROR: UAC2 feeder did not start; see $run/uac2-feeder.log"
+    return 1
+}
+
+stop_uac2_feeder() {
+    if [ -r "$uac2_pidfile" ]; then
+        read -r feeder_pid < "$uac2_pidfile" || feeder_pid=
+        case "$feeder_pid" in
+            ''|0|1|*[!0-9]*) ;;
+            *)
+                if [ -r "/proc/$feeder_pid/cmdline" ] &&
+                    tr '\000' '\n' < "/proc/$feeder_pid/cmdline" | grep -Fxq "$uac2_feeder"; then
+                    kill -TERM "$feeder_pid" 2>/dev/null || true
+                    n=0
+                    while kill -0 -- "-$feeder_pid" 2>/dev/null && [ "$n" -lt 20 ]; do
+                        sleep 0.1
+                        n=$((n + 1))
+                    done
+                    if [ "$n" -eq 20 ]; then
+                        kill -KILL -- "-$feeder_pid" 2>/dev/null || true
+                    fi
+                fi
+                ;;
+        esac
+        rm -f "$uac2_pidfile"
+    fi
+    rm -f "$run/uac2-feeder.pcm"
+    rm -f "$run/uac2-feeder.stderr"
+}
+
+stop_gadget() {
+    stop_uac2_feeder
+    if [ -r "$gadget/UDC" ] && [ -n "$(cat "$gadget/UDC")" ]; then
+        printf '\n' > "$gadget/UDC"
+    fi
+    for fn in ffs.adb ffs.mtp ncm.usb0 ecm.usb0 uac2.usb0 hid.usb0; do
+        if [ -L "$gadget/configs/c.1/$fn" ]; then
+            rm "$gadget/configs/c.1/$fn"
+        fi
+    done
+    [ ! -L "$gadget/os_desc/c.1" ] || rm "$gadget/os_desc/c.1"
+    stop_ffs adb
+    stop_ffs mtp
+    rm -f "$run/usb_stream_bits"
+    ip link set usb0 down 2>/dev/null || true
+}
+
+stop_gadget
+if [ "$command" = stop ] || { [ "$mode" = charge ] && [ "$adb_enabled" = 0 ]; }; then
+    publish_mode "$mode" ""
+    exit 0
+fi
+publish_mode stop ""
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then stop_gadget; publish_mode "$mode" ""; fi' EXIT
+
+modprobe libcomposite 2>/dev/null || true
+modprobe dwc2 2>/dev/null || true
+mountpoint -q /sys/kernel/config 2>/dev/null || mount -t configfs configfs /sys/kernel/config
+mkdir -p "$gadget"
+
+printf '0x1d6b\n' > "$gadget/idVendor"
+if [ "$mode" = audio ]; then
+    printf '0x0105\n' > "$gadget/idProduct"
+else
+    printf '0x0104\n' > "$gadget/idProduct"
+fi
+printf '0x0200\n' > "$gadget/bcdUSB"
+printf '0x0300\n' > "$gadget/bcdDevice"
+printf '0xEF\n' > "$gadget/bDeviceClass"
+printf '0x02\n' > "$gadget/bDeviceSubClass"
+printf '0x01\n' > "$gadget/bDeviceProtocol"
+mkdir -p "$gadget/strings/0x409" "$gadget/configs/c.1/strings/0x409"
+serial=$(cat /etc/machine-id 2>/dev/null || true)
+printf '%s\n' "${serial:-sogou-e1}" > "$gadget/strings/0x409/serialnumber"
+printf 'Sogou\n' > "$gadget/strings/0x409/manufacturer"
+printf 'Sogou E1\n' > "$gadget/strings/0x409/product"
+printf 'Sogou E1 USB\n' > "$gadget/configs/c.1/strings/0x409/configuration"
+printf '250\n' > "$gadget/configs/c.1/MaxPower"
+
+start_ffs() (
+    fn=$1
+    daemon=$2
+    dir=/dev/usb-ffs/$fn
+    if [ ! -x "$daemon" ]; then
+        echo "$fn skipped: missing $daemon"
+        return 1
+    fi
+    mkdir -p "$gadget/functions/ffs.$fn" "$dir" || return 1
+    if ! mount -t functionfs "$fn" "$dir"; then
+        echo "$fn skipped: mount functionfs failed"
+        return 1
+    fi
+    if [ "$fn" = adb ]; then
+        ADBD_PORT=0 "$daemon" 9>&- > /run/sogou-usb-adb.log 2>&1 &
+    else
+        "$daemon" 9>&- > /run/sogou-usb-mtp.log 2>&1 &
+    fi
+    pid=$!
+    printf '%s\n' "$pid" > "/run/sogou-usb-$fn.pid"
+    i=0
+    while [ ! -e "$dir/ep1" ] && kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -e "$dir/ep1" ] && kill -0 "$pid" 2>/dev/null; then
+        if ln -s "$gadget/functions/ffs.$fn" "$gadget/configs/c.1/ffs.$fn"; then
+            echo "$fn ready (pid=$pid)"
+            return 0
+        fi
+    fi
+    echo "$fn failed to create ep1 in 4s"
+    kill "$pid" 2>/dev/null || true
+    rm -f "/run/sogou-usb-$fn.pid"
+    umount "$dir" 2>/dev/null || true
+    return 1
+)
+
+bits=24
+if [ "$mode" = audio ]; then
+    printf 'Sogou E1 AI Mic\n' > "$gadget/strings/0x409/product"
+    mkdir -p "$gadget/functions/uac2.usb0"
+    printf 'Sogou E1 AI Mic\n' > "$gadget/functions/uac2.usb0/function_name"
+    printf 'Sogou E1 AI Mic\n' > "$gadget/functions/uac2.usb0/p_it_name"
+    printf '0\n' > "$gadget/functions/uac2.usb0/c_chmask"
+    printf '1\n' > "$gadget/functions/uac2.usb0/p_chmask"
+    printf '48000\n' > "$gadget/functions/uac2.usb0/p_srate"
+    if ! printf '3\n' > "$gadget/functions/uac2.usb0/p_ssize" 2>/dev/null ||
+       ! printf '3\n' > "$gadget/functions/uac2.usb0/c_ssize" 2>/dev/null; then
+        printf '2\n' > "$gadget/functions/uac2.usb0/p_ssize"
+        printf '2\n' > "$gadget/functions/uac2.usb0/c_ssize"
+        bits=16
+    fi
+    ln -sf "$gadget/functions/uac2.usb0" "$gadget/configs/c.1/uac2.usb0"
+elif [ "$mode" = mtp ]; then
+    mkdir -p /data/recordings
+    chown 1000:1000 /data/recordings 2>/dev/null || true
+    /usr/local/sbin/sogou-mtp-sync || true
+    start_ffs mtp /opt/sogou/umtprd
+    setsid /usr/local/sbin/sogou-mtp-sync --watch 9>&- </dev/null \
+        > "$run/mtp-sync.log" 2>&1 &
+    printf '%s\n' "$!" > "$run/mtp-sync.pid"
+fi
+if [ "$adb_enabled" = 1 ]; then
+    start_ffs adb /opt/sogou/bin/adbd
+fi
+# FunctionFS supplies WINUSB + DeviceInterfaceGUID; configfs serves the Windows
+# Microsoft OS discovery request only when this configuration is selected.
+printf 'MSFT100\n' > "$gadget/os_desc/qw_sign"
+printf '0xcd\n' > "$gadget/os_desc/b_vendor_code"
+ln -s "$gadget/configs/c.1" "$gadget/os_desc/c.1"
+printf '1\n' > "$gadget/os_desc/use"
+
+udc=
+i=0
+while [ "$i" -lt 30 ]; do
+    for c in /sys/class/udc/*; do
+        [ -e "$c" ] || continue
+        udc=${c##*/}
+        break
+    done
+    [ -z "$udc" ] || break
+    sleep 1
+    i=$((i + 1))
+done
+if [ -z "$udc" ]; then
+    echo "ERROR: no UDC found"
+    exit 1
+fi
+
+# Normal modes use at most three IN endpoints; preserve all requested functions.
+if ! printf '%s\n' "$udc" > "$gadget/UDC" 2>/dev/null; then
+    echo "ERROR: failed to bind $mode on $udc"
+    exit 1
+fi
+
+active_fns=
+for fn in uac2.usb0 ffs.mtp ffs.adb; do
+    if [ -L "$gadget/configs/c.1/$fn" ]; then
+        active_fns="${active_fns:+$active_fns,}$fn"
+    fi
+done
+for ffs in mtp adb; do
+    [ -L "$gadget/configs/c.1/ffs.$ffs" ] || stop_ffs "$ffs"
+done
+echo "Bound $udc successfully: $active_fns"
+if [ -L "$gadget/configs/c.1/uac2.usb0" ]; then
+    printf '%s\n' "$bits" > "$run/usb_stream_bits"
+    start_uac2_feeder
+fi
+publish_mode "$mode" "$active_fns"
+trap - EXIT

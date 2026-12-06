@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -26,6 +27,7 @@
 
 #define BOOTANIM_ACTIVE_PATH "/run/sogou/bootanim.active"
 #define BOOTANIM_DONE_PATH   "/run/sogou/bootanim.done"
+#define BOOTANIM_LOCK_PATH   "/run/sogou/bootanim.lock"
 #define UI_READY_PATH        "/run/sogou/ui-ready"
 
 static volatile sig_atomic_t running = 1;
@@ -69,6 +71,7 @@ static unsigned flush_count = 0;
 /* Bootanim zero-race framebuffer flush gating */
 static lv_display_flush_cb_t g_real_fb_flush = NULL;
 static bool g_fb_flush_gated = false;
+static int g_fb_lock_fd = -1;
 
 static shell_app_entry_t g_apps[MAX_SHELL_APPS];
 static int g_app_count = 0;
@@ -83,10 +86,10 @@ static int g_active_app_idx = -1;
 static void *g_active_app_ctx = NULL;
 static uint32_t g_volume_deadline_ms = 0;
 static uint32_t g_last_ui_refresh_ms = 0;
-static uint32_t g_last_hw_poll_ms = 0;
 static uint32_t screen_off_since_ms;
 static bool screen_off_tracked, auto_suspend_requested;
 static bool g_usb_seen, g_usb_online;
+static bool g_ac_online, g_charging;
 
 #define BASE_STACK_MAX 24
 #define OVERLAY_STACK_MAX 8
@@ -125,13 +128,21 @@ static void sig_stop(int sig)
     running = 0;
 }
 
+static bool bootanim_active(void)
+{
+    return access(BOOTANIM_ACTIVE_PATH, F_OK) == 0 && access(BOOTANIM_DONE_PATH, F_OK) != 0;
+}
+
 static void gated_fb_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    if(g_fb_flush_gated || !g_real_fb_flush) {
+    if(g_fb_flush_gated || !g_real_fb_flush || flock(g_fb_lock_fd, LOCK_SH | LOCK_NB) < 0) {
         lv_display_flush_ready(disp);
         return;
     }
-    g_real_fb_flush(disp, area, px_map);
+    /* Also cover late startup and marker publication after the initial handoff probe. */
+    if(bootanim_active()) lv_display_flush_ready(disp);
+    else g_real_fb_flush(disp, area, px_map);
+    flock(g_fb_lock_fd, LOCK_UN);
 }
 
 static void create_marker_atomic(const char *path)
@@ -1255,7 +1266,7 @@ static void shell_on_key(unsigned code, int value)
         return;
     }
 
-    if(hw_is_asleep()) return; /* Only a short POWER press or double-tap wakes. */
+    if(hw_is_asleep()) return; /* Only physical POWER wakes. */
     if(pin_locked) return;
     if(code == KEY_BACK && value == 1) { shell_request_back(); return; }
     if(g_view == VIEW_PASSKEY) return;
@@ -1466,31 +1477,38 @@ static void shell_tick(void)
         g_apps[g_active_app_idx].desc->on_tick(g_active_app_ctx, now);
     }
 
-    /* Periodic UI update (500ms) */
-    if(now - g_last_ui_refresh_ms >= 500u) {
-        g_last_ui_refresh_ms = now;
+    /* Consume cable/charger changes on the existing UI tick, not the clock refresh cadence. */
+    bool periodic = now - g_last_ui_refresh_ms >= 500u;
+    bool screen_awake = !hw_is_asleep();
+    if(periodic || (!smoke_mode && screen_awake)) {
         hw_snapshot_t snap;
         hw_snapshot(&snap);
-        observe_usb(&snap);
-        if(base_count) shell_update_watchface(base_stack[0].obj, &snap, smoke_mode);
-        if(g_view == SHELL_VIEW_STATUS_TILE && tile_index != 2) shell_update_status_tile(g_view_obj, &snap, smoke_mode);
-        else if(g_view == SHELL_VIEW_QUICK_SETTINGS) shell_update_quick_settings(g_view_obj, &snap, smoke_mode);
+        bool power_changed = snap.usb_online != g_usb_online || snap.ac_online != g_ac_online ||
+                             snap.charging != g_charging;
+        if(periodic || power_changed) {
+            observe_usb(&snap);
+            g_ac_online = snap.ac_online;
+            g_charging = snap.charging;
+            if(base_count) shell_update_watchface(base_stack[0].obj, &snap, smoke_mode);
+            if(g_view == SHELL_VIEW_STATUS_TILE && tile_index != 2)
+                shell_update_status_tile(g_view_obj, &snap, smoke_mode);
+            else if(g_view == SHELL_VIEW_QUICK_SETTINGS)
+                shell_update_quick_settings(g_view_obj, &snap, smoke_mode);
+            if(power_changed && screen_awake && !smoke_mode) lv_refr_now(lv_display_get_default());
+        }
 
         /* Auto-sleep check */
-        hw_ui_prefs_t prefs; hw_ui_prefs_get(&prefs);
-        if(!smoke_mode && !hw_is_asleep() && g_view != SHELL_VIEW_SHUTDOWN &&
-           !(snap.dsp.recording && prefs.never_lock_recording) &&
-           (now - hw_last_activity_ms() >= (uint32_t)prefs.auto_lock_sec * 1000u)) {
-            hw_screen_sleep(true);
+        if(periodic) {
+            g_last_ui_refresh_ms = now;
+            hw_ui_prefs_t prefs; hw_ui_prefs_get(&prefs);
+            if(!smoke_mode && screen_awake &&
+               !(snap.dsp.recording && prefs.never_lock_recording) &&
+               (now - hw_last_activity_ms() >= (uint32_t)prefs.auto_lock_sec * 1000u)) {
+                hw_screen_sleep(true);
+            }
         }
     }
     if(now - last_modal_poll >= 200u) { last_modal_poll = now; poll_pair_overlay(); }
-
-    /* Periodic background stats refresh (5s) */
-    if(!smoke_mode && now - g_last_hw_poll_ms >= 5000u) {
-        g_last_hw_poll_ms = now;
-        hw_refresh();
-    }
 }
 
 /* =========================================================================
@@ -1839,8 +1857,8 @@ static int run_stress_suite(lv_display_t *display)
     lv_indev_set_scroll_limit(indev, 10);
 #define REQUIRE(test) do { if(!(test)) { fprintf(stderr, "STRESS failed at line %d: %s\n", __LINE__, #test); return 1; } } while(0)
 
-    /* Real sleep filter: single taps, holds, drags, slow/distant pairs never
-     * reach LVGL or wake. Both completed taps are consumed on successful wake. */
+    /* Screen-off touch is ignored completely, including double taps. Only
+     * physical POWER wakes, without passing touch through to LVGL. */
     stress_nav(SHELL_VIEW_WATCHFACE);
     hw_screen_set_wake_cb(stress_wake_cb);
     unsigned haptics = hw_test_haptic_count(), clicks = stress_clicks;
@@ -1866,7 +1884,7 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(hw_test_haptic_count() == haptics);
     REQUIRE(hw_screen_sleep(true));
 
-    /* Reject >64px; include exact 64px/380ms acceptance boundary. */
+    /* Former 64px/380ms double-tap boundary must also remain asleep. */
     uint32_t t = stress_ms;
     hw_screen_filter_touch(100, 100, true, t);
     hw_screen_filter_touch(100, 100, false, t + 20);
@@ -1881,6 +1899,10 @@ static int run_stress_suite(lv_display_t *display)
     hw_screen_filter_touch(164, 100, true, t + 1340);
     REQUIRE(hw_is_asleep());
     hw_screen_filter_touch(164, 100, false, t + 1380);
+    REQUIRE(hw_is_asleep());
+    REQUIRE(stress_wakes == 1);
+    shell_on_key(KEY_POWER, 1);
+    shell_on_key(KEY_POWER, 0);
     REQUIRE(!hw_is_asleep());
     REQUIRE(hw_screen_test_backlight() == 0);
     hw_screen_tick(stress_ms);
@@ -1907,8 +1929,8 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(stress_wakes == 3);
     REQUIRE(hw_test_haptic_count() == haptics);
     hw_screen_set_wake_cb(on_screen_wake);
-    printf("WAKE PASS: single/slow/distant/drag touches ignored; "
-            "64px/380ms double-tap and FIRST POWER press wake; 0 wake haptics; "
+    printf("WAKE PASS: all screen-off touch including double-tap ignored; "
+            "ONLY FIRST POWER press wakes; 0 wake haptics; "
             "10 monotonic eased backlight steps in 200ms; UI-thread hook three times.\n");
 
     /* Inspect the DURING-drag coordinates, not just release-only routing. */
@@ -2447,7 +2469,11 @@ static int run_stress_suite(lv_display_t *display)
     REQUIRE(stress_label(g_view_obj, "序列号"));
     REQUIRE(stress_click_label(indev, "版本"));
     REQUIRE(stress_label(g_view_obj, SOGOU_BUILD_ID) && stress_label(g_view_obj, "当前槽位"));
-    REQUIRE(stress_label(g_view_obj, "Debian 13.8 (Trixie)"));
+    hw_build_info_t build_info;
+    hw_build_get_info(&build_info);
+    REQUIRE(strcmp(build_info.os_name, "Alpine Linux") == 0);
+    REQUIRE(strcmp(build_info.base_system, "Alpine Linux") == 0 &&
+            stress_label(g_view_obj, build_info.base_system));
     REQUIRE(stress_swipe(indev, LV_DIR_RIGHT, SHELL_VIEW_APP));
     REQUIRE(stress_click_label(indev, "设备标识符"));
     REQUIRE(stress_label(g_view_obj, "WLAN MAC") && stress_label(g_view_obj, "蓝牙地址"));
@@ -2739,8 +2765,14 @@ int main(int argc, char **argv)
     bool handoff_active = false;
     int tty_fd = -1;
     if(!smoke_mode) {
-        handoff_active = (access(BOOTANIM_ACTIVE_PATH, F_OK) == 0) &&
-                         (access(BOOTANIM_DONE_PATH, F_OK) != 0);
+        mkdir("/run/sogou", 0755);
+        g_fb_lock_fd = open(BOOTANIM_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if(g_fb_lock_fd < 0) {
+            perror(BOOTANIM_LOCK_PATH);
+            hw_shutdown();
+            return 1;
+        }
+        handoff_active = bootanim_active();
         if(!handoff_active) {
             tty_fd = open("/dev/tty1", O_RDWR | O_CLOEXEC);
             if(tty_fd < 0) tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
@@ -2765,16 +2797,14 @@ int main(int argc, char **argv)
         if(!display) {
             fprintf(stderr, "Cannot create fbdev display\n");
             hw_shutdown();
+            close(g_fb_lock_fd);
             if(tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
             return 1;
         }
         lv_linux_fbdev_set_file(display, "/dev/fb0");
-        if(handoff_active) {
-            /* Gate physical /dev/fb0 writes while Watch Face builds off-screen in parallel */
-            g_real_fb_flush = display->flush_cb;
-            g_fb_flush_gated = true;
-            lv_display_set_flush_cb(display, gated_fb_flush_cb);
-        }
+        g_real_fb_flush = display->flush_cb;
+        g_fb_flush_gated = handoff_active;
+        lv_display_set_flush_cb(display, gated_fb_flush_cb);
     }
     lv_display_set_dpi(display, 160);
 
@@ -2829,18 +2859,21 @@ int main(int argc, char **argv)
         /* Signal ui-ready to sogou-bootanim */
         create_marker_atomic(UI_READY_PATH);
 
-        if(handoff_active) {
-            /* Keep /dev/fb0 gated until /run/sogou/bootanim.done appears (8000ms bounded wait) */
+        if(handoff_active || bootanim_active()) {
+            /* Wait for the player to release the framebuffer (8000ms bounded wait). */
+            g_fb_flush_gated = true;
             uint32_t wait_start = hw_millis();
-            while(running && access(BOOTANIM_DONE_PATH, F_OK) != 0 &&
-                  (hw_millis() - wait_start < BOOTANIM_WAIT_MAX_MS)) {
+            while(running && bootanim_active() && (hw_millis() - wait_start < BOOTANIM_WAIT_MAX_MS)) {
                 struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
                 nanosleep(&ts, NULL);
             }
-            if(running && access(BOOTANIM_DONE_PATH, F_OK) != 0 &&
-               access(BOOTANIM_ACTIVE_PATH, F_OK) == 0) {
+            if(running && bootanim_active()) {
                 /* Hung bootanim safeguard: ensure it stops before ungating /dev/fb0 */
                 stop_hung_bootanim();
+                if(flock(g_fb_lock_fd, LOCK_EX | LOCK_NB) == 0) {
+                    unlink(BOOTANIM_ACTIVE_PATH);
+                    flock(g_fb_lock_fd, LOCK_UN);
+                }
             }
             if(tty_fd < 0) {
                 tty_fd = open("/dev/tty1", O_RDWR | O_CLOEXEC);
@@ -2879,6 +2912,7 @@ int main(int argc, char **argv)
     unload_all_plugins();
     hw_shutdown();
     lv_deinit();
+    if(g_fb_lock_fd >= 0) close(g_fb_lock_fd);
     if(tty_fd >= 0) { ioctl(tty_fd, KDSETMODE, KD_TEXT); close(tty_fd); }
     return rc;
 }

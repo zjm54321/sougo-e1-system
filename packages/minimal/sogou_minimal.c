@@ -51,6 +51,7 @@ enum { SCREEN_MS = 3000, IDLE_MS = 5000, DOUBLE_MS = 400, HOLD_MS = 1500,
 #ifndef FW_SETENV
 #define FW_SETENV "/usr/bin/fw_setenv"
 #endif
+#define KEY_LED_RECORD_PATTERN "20 900 255 900 20 300\n"
 #define KEY_LED_PAUSE_PATTERN "255 120 255 0 0 120 0 0 255 120 255 0 0 650 0 0\n"
 #define PCM "/dev/snd/pcmC1D0c" /* hw:1,0 capture */
 
@@ -59,10 +60,10 @@ typedef enum { NOTHING, PLAY, MARK, STOP, SUSPEND, NORMAL, POWER_OFF } Action;
 typedef enum {
     LED_UNKNOWN = -1,
     LED_OFF = 0,
-    LED_REC = 1,
-    LED_PAUSE_PAT = 2,
-    LED_PAUSE_SW_ON = 3,
-    LED_PAUSE_SW_OFF = 4,
+    LED_REC_PAT,
+    LED_REC_SOLID,
+    LED_PAUSE_PAT,
+    LED_PAUSE_DIM,
 } LedMode;
 
 typedef struct {
@@ -100,9 +101,8 @@ typedef struct {
     State state;
     int keys[MAX_KEYS], nkeys, rumble, effect;
     LedMode led_mode;
-    bool led_pattern_failed;
     bool data_mounted, dirty, codec_ready, error, saved;
-    uint64_t pause_at, draw_at, info_at;
+    uint64_t draw_at, info_at;
     unsigned peak;
     int battery;
     uint64_t storage;
@@ -1107,26 +1107,31 @@ static void set_led_off(App *a)
     a->led_mode = ok ? LED_OFF : LED_UNKNOWN;
 }
 
-static void set_led_recording(App *a, bool force)
+static bool set_led_pattern(const char *pattern)
 {
-    if (!force && a->led_mode == LED_REC) return;
-    bool ok = write_sys(LED "/trigger", "none\n");
+    if (!write_sys(LED "/trigger", "pattern\n")) return false;
+    optional_sys(LED "/repeat", "-1\n");
+    return write_sys(LED "/pattern", pattern);
+}
+
+static void set_led_recording(App *a)
+{
+    if (a->led_mode == LED_REC_PAT || a->led_mode == LED_REC_SOLID) return;
+    if (set_led_pattern(KEY_LED_RECORD_PATTERN)) {
+        a->led_mode = LED_REC_PAT;
+        return;
+    }
+    optional_sys(LED "/trigger", "none\n");
     int max = read_int(LED "/max_brightness", 255);
     char brightness[16];
     snprintf(brightness, sizeof brightness, "%d\n", max);
-    ok = write_sys(LED "/brightness", brightness) && ok;
-    /* A failed/deferred sysfs write must be retried, not cached as ON. */
-    a->led_mode = ok ? LED_REC : LED_UNKNOWN;
+    a->led_mode = write_sys(LED "/brightness", brightness) ? LED_REC_SOLID : LED_UNKNOWN;
 }
 
 static void update_screen(App *a, uint64_t now)
 {
     if (!a->control.screen) {
-        if (a->fb.lit) {
-            display_power(&a->fb, false);
-            /* Keep bottom red recording LED solid ON when screen auto-blanks during recording. */
-            if (a->state == RECORDING) set_led_recording(a, true);
-        }
+        if (a->fb.lit) display_power(&a->fb, false);
         a->peak = 0;
         return;
     }
@@ -1219,61 +1224,24 @@ static void haptic(const App *a)
     if (write(a->rumble, &pulse, sizeof pulse) != (ssize_t)sizeof pulse) perror("MARK haptic");
 }
 
-static int led_state(const App *a, uint64_t now, uint64_t *deadline)
+static void set_led_paused(App *a)
 {
-    /* Recording indication is strictly independent of screen blanking/wake filtering. */
-    if (a->state == RECORDING) return 255; /* solid bright red on key_led */
-    if (a->state == IDLE) return 0;
-    unsigned phase = (unsigned)((now - a->pause_at) % 1010);
-    unsigned next = phase < 120 ? 120 : phase < 240 ? 240 : phase < 360 ? 360 : 1010;
-    *deadline = now + next - phase;
-    return next == 120 || next == 360 ? 255 : 0;
-}
-
-static bool set_led_pause_pattern(App *a)
-{
-    if (a->led_mode == LED_PAUSE_PAT) return true;
-    optional_sys(LED "/trigger", "none\n");
-    optional_sys(LED "/brightness", "0\n");
-    if (!write_sys(LED "/trigger", "pattern\n")) return false;
-    optional_sys(LED "/repeat", "-1\n");
-    const char *pat_path = access(LED "/hw_pattern", W_OK) == 0
-                         ? LED "/hw_pattern" : LED "/pattern";
-    if (!write_sys(pat_path, KEY_LED_PAUSE_PATTERN)) {
-        optional_sys(LED "/trigger", "none\n");
-        return false;
+    if (a->led_mode == LED_PAUSE_PAT || a->led_mode == LED_PAUSE_DIM) return;
+    if (set_led_pattern(KEY_LED_PAUSE_PATTERN)) {
+        a->led_mode = LED_PAUSE_PAT;
+        return;
     }
-    a->led_mode = LED_PAUSE_PAT;
-    return true;
+    optional_sys(LED "/trigger", "none\n");
+    a->led_mode = write_sys(LED "/brightness", "20\n") ? LED_PAUSE_DIM : LED_UNKNOWN;
 }
 
 static void sync_led(App *a, uint64_t now, uint64_t *deadline)
 {
-    if (a->state == RECORDING) {
-        set_led_recording(a, false);
-        if (a->led_mode == LED_UNKNOWN && now + 100 < *deadline)
-            *deadline = now + 100;
-        return;
-    }
-    if (a->state == IDLE) {
-        set_led_off(a);
-        if (a->led_mode == LED_UNKNOWN && now + 100 < *deadline)
-            *deadline = now + 100;
-        return;
-    }
-    /* PAUSED: prefer kernel pattern trigger (zero CPU wakeups), fallback to software double-blink. */
-    if (!a->led_pattern_failed) {
-        if (set_led_pause_pattern(a)) return;
-        a->led_pattern_failed = true;
-    }
-    int val = led_state(a, now, deadline);
-    LedMode want = val ? LED_PAUSE_SW_ON : LED_PAUSE_SW_OFF;
-    if (a->led_mode != want) {
-        if (a->led_mode != LED_PAUSE_SW_ON && a->led_mode != LED_PAUSE_SW_OFF)
-            optional_sys(LED "/trigger", "none\n");
-        a->led_mode = write_sys(LED "/brightness", val ? "255\n" : "0\n")
-                    ? want : LED_UNKNOWN;
-    }
+    if (a->state == RECORDING) set_led_recording(a);
+    else if (a->state == PAUSED) set_led_paused(a);
+    else set_led_off(a);
+    if (a->led_mode == LED_UNKNOWN && now + 100 < *deadline)
+        *deadline = now + 100;
 }
 
 static void stop_recording(App *a)
@@ -1322,7 +1290,6 @@ static void suspend_now(App *a)
     uint64_t now = ms_now();
     controls_resume(&a->control, now);
     if (a->state == IDLE) a->saved = false;
-    a->pause_at = now + WAKE_FILTER_MS;
     a->peak = 0;
 }
 
@@ -1387,7 +1354,6 @@ static void apply_action(App *a, Action action, uint64_t now, time_t wall)
         if (a->state == RECORDING) {
             pcm_close(&a->pcm);
             a->state = PAUSED;
-            a->pause_at = now;
         } else if (a->rec.dir < 0) {
             fputs("No mounted recordings directory\n", stderr);
             a->error = true;

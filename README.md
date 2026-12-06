@@ -128,11 +128,11 @@ flowchart LR
 │   ├── bootanim/
 │   └── minimal/
 ├── system/
-│   ├── rootfs/
+│   ├── alpine/
 │   └── keys/          # 公开证书；私钥保持 gitignored
 ├── tools/
+│   ├── build/
 │   └── flasher/
-├── scripts/
 └── docs/
 ```
 

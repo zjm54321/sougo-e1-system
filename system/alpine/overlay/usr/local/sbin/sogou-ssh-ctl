@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+state=${SOGOU_SSH_STATE_DIR:-/var/lib/sogou}
+properties=${SOGOU_BUILD_PROP:-/etc/sogou/build.prop}
+service=${SOGOU_SSH_SERVICE_DIR:-/run/service/sshd}
+command=${1:-status}
+[ "$#" -le 1 ] || exit 2
+policy() {
+    if [ -f "$state/ssh_enabled" ]; then
+        value=$(cat "$state/ssh_enabled")
+        case "$value" in 0|1) printf '%s\n' "$value"; return ;; esac
+        echo "Invalid SSH policy in $state/ssh_enabled: expected 0 or 1" >&2
+        return 2
+    fi
+    if grep -qx 'ro.sogou.build.type=userdebug' "$properties"; then printf '1\n'; else printf '0\n'; fi
+}
+save_policy() {
+    mkdir -p "$state"
+    umask 077
+    temporary=$(mktemp "$state/.ssh_enabled.XXXXXX")
+    printf '%s\n' "$1" > "$temporary"
+    mv -f "$temporary" "$state/ssh_enabled"
+}
+apply() {
+    if [ "$(policy)" = 1 ]; then s6-svc -u "$service"; else s6-svc -d "$service"; fi
+}
+case "$command" in
+    status) policy ;;
+    enable) save_policy 1; apply ;;
+    disable) save_policy 0; apply ;;
+    apply) apply ;;
+    *) echo "Usage: $0 status|enable|disable|apply" >&2; exit 2 ;;
+esac

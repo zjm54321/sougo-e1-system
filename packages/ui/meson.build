@@ -18,11 +18,12 @@ ui = executable('sogou-m3-ui',
   dependencies: [zlib, libdl, libm, threads], export_dynamic: true,
   install: true, install_dir: '.', install_rpath: install_rpath,
   build_rpath: host_zlib_rpath)
-executable('sogou-led-haptic', 'libm3/hw_hal.c', include_directories: ui_inc,
+led_haptic = executable('sogou-led-haptic', 'libm3/hw_hal.c', include_directories: ui_inc,
   c_args: ui_c + strict_c + ['-DSOGOU_FEEDBACK_TOOL'],
   link_args: ['-Wl,--gc-sections'],
   dependencies: [libm, threads], install: true, install_dir: '.',
   install_rpath: install_rpath)
+package_targets += [m3, ui, led_haptic]
 foreach app_id : ['recorder', 'library', 'bt-mic', 'settings', 'presenter']
   subdir('apps' / app_id)
 endforeach

@@ -1,0 +1,19 @@
+#!/bin/sh
+action=$(cat /run/sogou/shutdown 2>/dev/null || printf reboot)
+for service in /run/service/*; do
+    [ ! -p "$service/supervise/control" ] || s6-svc -d "$service" 2>/dev/null || true
+done
+/usr/local/sbin/sogou-usb-gadget stop || true
+sync
+for target in /etc/ssh /home/sogou /var/lib/alsa /var/lib/rauc /var/lib/chrony \
+    /var/lib/bluetooth /var/lib/iwd /var/lib/sogou; do
+    umount "$target" || true
+done
+umount /data || true
+sync
+# The kernel GPIO0_C0 force-feedback driver owns the pin. No reboot/minimal pulse.
+case "$action" in
+    poweroff) /usr/local/sbin/sogou-final-haptic poweroff; exec /bin/busybox poweroff -f ;;
+    halt) exec /bin/busybox halt -f ;;
+    *) exec /bin/busybox reboot -f ;;
+esac

@@ -44,6 +44,6 @@ umtprd_sources = files(
   'src/usb_gadget.c',
   'src/usbstring.c',
 )
-executable('umtprd', umtprd_sources, include_directories: include_directories('inc'),
+umtprd = executable('umtprd', umtprd_sources, include_directories: include_directories('inc'),
   c_args: ['-w'], dependencies: [dependency('threads'), cc.find_library('rt')],
   install: true, install_dir: '.', install_rpath: '/opt/sogou/lib')

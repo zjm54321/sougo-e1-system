@@ -40,7 +40,7 @@ eMMC 总容量固定为 **`60,620,800` 扇区（512 B/扇区，约 28.9 GiB）**
 
 ## 2. Release（只读 EROFS）vs Debug（可写 ext4）与 `/data` 持久化
 
-[`scripts/build-rootfs.sh`](../scripts/build-rootfs.sh) 支持 `--profile debug` 与 `--profile release` 两种镜像配置，两者共用同一套 `/data` 绑定挂载框架（[`system/rootfs/overlay/etc/fstab`](../system/rootfs/overlay/etc/fstab)）与 RAUC `type=raw` 槽位写入方式。
+[`system/alpine/build_rootfs.py`](../system/alpine/build_rootfs.py) 由原生 Meson 子树调用，支持 `--profile debug` 与 `--profile release` 两种镜像配置，两者共用同一套 `/data` 绑定挂载框架（[`system/alpine/overlay/etc/fstab`](../system/alpine/overlay/etc/fstab)）与 RAUC `type=raw` 槽位写入方式。
 
 | 特性 | Debug Profile (`--profile debug`) | Release Profile (`--profile release`) |
 | --- | --- | --- |

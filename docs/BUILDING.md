@@ -17,103 +17,66 @@ SogouOS 的所有上游源码与模型均锁定在 [`sources.lock`](../sources.l
 | **RNNoise (v0.2)** | `https://github.com/xiph/rnnoise.git` | `904a876dce1f9ab8860c0a5000ed151f9f6eef58`（系统工具链构建另应用修复 `372f7b4b76cde4ca1ec4605353dd17898a99de38`） | `$BUILD/rnnoise` |
 | **RNNoise 模型** | `https://media.xiph.org/rnnoise/models/rnnoise_data-0b50c45.tar.gz` | SHA-256 `4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43` | 下载至 `$BUILD/rnnoise/` |
 
-默认构建根路径为 `BUILD=/tmp/opencode/sogou-e1-build`，可通过环境变量 `BUILD` 覆盖。
+默认工作目录为仓库下的 `.work/`，可通过 `SOGOU_WORK_DIR` 覆盖；产物目录通过 `SOGOU_OUT_DIR` 指定。
 
 ---
 
 ## 2. 本地 Nix 完整构建步骤
 
 ### 2.1 前置要求
-- Linux x86_64 主机（WSL2 / NixOS / 常见 Linux 发行版），已安装 `nix`（启用 flakes 或传统 `nix-shell`）并配置免密 `sudo -n`（`build-rootfs.sh` 与 `pack-ab-images.sh` 需执行 `debootstrap`、`chroot`、文件系统打包与检查）。
-- 启用 `binfmt_misc` 支持（`build-rootfs.sh` 会自动注册 `qemu-aarch64`）。
+- Linux x86_64 主机（WSL2 / NixOS / 常见 Linux 发行版），已安装 `nix` 并启用 flakes。
+- Alpine rootfs 使用签名 APK 交叉组装与 rootless 文件系统打包，不需要 `sudo`、挂载、`chroot` 或模拟器。
 
 ### 2.2 拉取锁定上游源码
 
 ```bash
-export BUILD=/tmp/opencode/sogou-e1-build
-mkdir -p "$BUILD/out"
-source sources.lock
-
-fetch_locked() {
-    local repo=$1 rev=$2 target=$3
-    if [[ ! -d "$target/.git" ]]; then
-        git init "$target"
-        git -C "$target" remote add origin "$repo"
-    fi
-    git -C "$target" fetch --depth=1 origin "$rev"
-    git -C "$target" checkout --detach FETCH_HEAD
-    [[ $(git -C "$target" rev-parse HEAD) == "$rev" ]]
-}
-
-fetch_locked "$UBOOT_REPO"  "$UBOOT_REV"  "$BUILD/u-boot-rk"
-fetch_locked "$KERNEL_REPO" "$KERNEL_REV" "$BUILD/kernel-6.12"
-fetch_locked "$LVGL_REPO"   "$LVGL_REV"   "$BUILD/lvgl"
-fetch_locked "$UMTPRD_REPO" "$UMTPRD_REV" "$BUILD/uMTP-Responder"
-fetch_locked "$RNNOISE_REPO" "$RNNOISE_REV" "$BUILD/rnnoise"
+export SOGOU_WORK_DIR=/tmp/opencode/sogou-e1-build
+export SOGOU_OUT_DIR=/tmp/opencode/sogou-e1-build/out
+nix develop --command just fetch
 ```
 
 ### 2.3 编译底层与用户态二进制
 
-各脚本检测到本地存在 `nix` / `nix-shell` 且未设置 `SOGOU_USE_SYSTEM_TOOLS=1` 时，会自动进入所需 Nix 工具环境并强制清理 Nix RPATH、将动态链接器设为 `/lib/ld-linux-aarch64.so.1`（兼容 Debian 13 glibc）：
+Nix 与 just 是同级入口，均由 Meson 管理构建；Python 3 构建器不递归进入 Nix 或执行主机 shell 脚本。用户态使用 LLVM Clang/LLD 23.1.5 与 AArch64 musl，Linux 内核保留上游 Kbuild，旧版 U-Boot proper 使用兼容 GCC。
 
 ```bash
-# 1. 编译 U-Boot next-dev 并生成/验证 uboot.img (2x 1 MiB LOADER)
-bash scripts/build-uboot.sh
-
-# 2. 编译 Linux 6.12.69-sogou-e1 内核、DTB、模块与 boot.img / resource.img
-#    （自动应用 bsp/kernel/drivers/*.patch 与 bsp/kernel/config/sogou-e1.fragment）
-bash scripts/build-kernel.sh
-
-# 3. 编译音频 DSP 引擎与 librnnoise.so.0
-bash packages/dsp/build.sh cross
-
-# 4. 编译早期启动动画播放器 sogou-bootanim 与极简模式 PID 1 程序 sogou-minimal
-bash packages/bootanim/build.sh
-bash packages/minimal/build.sh
-
-# 5. 编译 uMTP-Responder（MTP 录音文件传输守护进程）
-nix-shell -p pkgsCross.aarch64-multiplatform.stdenv.cc gnumake patchelf --run '
-  export NIX_DONT_SET_RPATH=1 NIX_LDFLAGS= NIX_LDFLAGS_FOR_TARGET=
-  make -C "$BUILD/uMTP-Responder" -j"$(nproc)" CC=aarch64-unknown-linux-gnu-gcc \
-    LDFLAGS="-Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1"
-  patchelf --remove-rpath "$BUILD/uMTP-Responder/umtprd"
-  install -m 0755 "$BUILD/uMTP-Responder/umtprd" "$BUILD/out/umtprd"
-'
-
-# 6. 编译模块化 LVGL 9.2 SystemUI、libsogou_m3.so 及全部 5 个应用插件
-bash packages/ui/build.sh cross
+# Linux 内核、DTB、模块、boot.img 与 resource.img
+JOBS=8 nix develop --command just kernel debug
+# U-Boot proper；Meson 先生成其校验所需的内核 DTB 与资源
+JOBS=8 nix develop --command just uboot debug
+# 全部用户态组件与五个 UI 应用插件
+JOBS=8 nix develop --command just packages debug
+# 四项原生 Meson ASan/UBSan 主机测试
+JOBS=8 nix develop --command just test
 ```
 
-> **单应用快速重编与主机测试**：
-> - 单独重编某一 UI 插件：`bash packages/ui/build.sh --app recorder`（支持 `recorder`、`library`、`bt-mic`、`settings`、`presenter`）。
-> - 主机渲染预览与 ASan/UBSan 压力测试：`bash packages/ui/build.sh host`、`bash packages/ui/build.sh stress`。
-> - 音频 DSP 单元测试与多场景仿真验证：`bash packages/dsp/build.sh test-doa`、`bash packages/dsp/build.sh verify`。
+Meson 的 `bsp/kernel/`、`bsp/uboot/` 与 `system/alpine/` 子树通过 `depend_files` 跟踪配置、补丁、驱动、启动资源、overlay 与 Python 模块。
 
 ### 2.4 构建根文件系统（Debug vs Release）
 
 ```bash
 # Debug 配置：可写 ext4 (userdebug)，默认开启 SSH，持久化日志
-bash scripts/build-rootfs.sh --profile debug
+JOBS=8 nix develop --command just rootfs debug
 
 # Release 配置：只读 LZ4HC EROFS (user)，默认关闭 SSH，内存 tmpfs 日志
-bash scripts/build-rootfs.sh --profile release
+JOBS=8 nix develop --command just rootfs release
 ```
 
-- 如需修改版本标识，可传入环境变量 `SOGOU_BUILD_ID=SE1A.261204.001`（必须匹配 `^SE1A\.[A-Za-z0-9._-]+$`；未指定时读取 `system/rootfs/overlay/etc/sogou/build.prop`）。
-- 若已完成过一次 Debian bootstrap，仅修改了 overlay、内核模块或应用二进制，可附加 `--repack` 跳过重新下载 Debian 包：
+- 如需修改版本标识，可传入环境变量 `SOGOU_BUILD_ID=SE1A.261204.001`（必须匹配 `^SE1A\.[A-Za-z0-9._-]+$`；未指定时由 `tools/build/version.py` 生成）。
+- 若已完成过一次 Alpine 组装，仅修改了 overlay、内核模块或应用二进制，可直接使用 Python 构建器的 `--repack` 重打包现有 staging：
   ```bash
-  bash scripts/build-rootfs.sh --repack --profile release
+  nix develop --command python3 system/alpine/build_rootfs.py --repack --profile release
   ```
 
 ### 2.5 打包 OTA 升级包 vs 完整 Windows 工厂刷机包
 
-`scripts/pack-ab-images.sh` 接受以下核心参数：
+Meson 的 `ota` 目标串联内核、U-Boot、用户态、rootfs 与签名。`system/alpine/pack_ota.py` 保留已有产物的独立打包与 Windows 工厂包接口：
 
 | 模式 | 命令示例 | 说明与前置条件 |
 | --- | --- | --- |
-| **仅生成签名 OTA 包（纯仓库模式）** | `bash scripts/pack-ab-images.sh --ota-only --profile release` | 无需原厂闭源 `oem.img`；生成 `sogou-e1-<BUILD_ID>.raucb`、`.sha256`、`boot_a.img`、`rootfs_a.img`、`resource.img`、`uboot.img`。 |
-| **生成完整 Windows USB 工厂包** | `SOGOU_STOCK_OEM=/path/to/oem.img bash scripts/pack-ab-images.sh --profile release` | 除上述 OTA 产物外，生成 `boot_slot_b.img`、`data.img`、12 分区 GPT、`tools/flasher/plans/debian13_ab.json` 与 `sogou-e1-debian13-v3-windows.zip`。要求传入原厂 `oem.img` 且校验 SHA-256 为 `54d1027a41a22d0fd11cdc5f87d25fe8dc3371a180570720c34f99b48c8f7e37`。 |
-| **一步构建 rootfs 并打包** | `bash scripts/pack-ab-images.sh --build-rootfs --ota-only --profile release` | 内部先调用 `scripts/build-rootfs.sh --profile <profile>` 再执行打包。 |
+| **仅打包已有产物（纯仓库模式）** | `nix develop --command python3 system/alpine/pack_ota.py --ota-only --profile release` | 无需原厂闭源 `oem.img`；生成 `sogou-e1-<BUILD_ID>.raucb`、`.sha256`、`boot_a.img`、`rootfs_a.img`、`resource.img`、`uboot.img`。 |
+| **生成完整 Windows USB 工厂包** | `SOGOU_STOCK_OEM=/path/to/oem.img nix develop --command python3 system/alpine/pack_ota.py --profile release` | 在 release OTA 构建完成后打包；生成 `boot_slot_b.img`、`data.img`、12 分区 GPT、`tools/flasher/plans/debian13_ab.json` 与 `sogou-e1-debian13-v3-windows.zip`。要求传入原厂 `oem.img` 且校验 SHA-256 为 `54d1027a41a22d0fd11cdc5f87d25fe8dc3371a180570720c34f99b48c8f7e37`。 |
+| **完整构建并打包 OTA** | `JOBS=8 nix develop --command just ota release` | Meson 按依赖图完成全部构建，再由 Python 打包并验证签名。 |
 
 ---
 
@@ -130,7 +93,7 @@ bash scripts/build-rootfs.sh --profile release
 ### 3.2 本地生成自定义 PKI（适用于 Fork 自建固件）
 若你正在维护自己的 Fork，可在清空或移走 `system/keys/rauc-*.pem` 后运行：
 ```bash
-bash scripts/prepare-rauc-keys.sh
+python3 system/alpine/prepare_rauc_keys.py
 ```
 脚本会自动生成 4096-bit RSA 根 CA 与带 `Code Signing` 扩展用途的发布证书并校验公私钥匹配。
 

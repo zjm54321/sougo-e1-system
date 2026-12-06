@@ -47,6 +47,16 @@
 		gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
 		states = <1800000 0 3300000 1>;
 	};
+	/* The touch driver owns this switch, including reset/IRQ sequencing. */
+	vcc_touch: vcc-touch {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_touch";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio0 RK_PB5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <10000>;
+	};
 	charge-animation {
 		compatible = "rockchip,uboot-charge";
 		rockchip,uboot-charge-on = <1>;
@@ -180,6 +190,13 @@
 };
 &fiq_debugger { status = "okay"; };
 &dmc { status = "disabled"; };
+&rockchip_suspend {
+	status = "okay";
+	/* Stock sleep policy without the debug FSM output (bit 27). */
+	rockchip,sleep-mode-config = <(RKPM_PMU_HW_PLLS_PD | RKPM_PWM_VOLTAGE_DEFAULT)>;
+	rockchip,wakeup-config = <RKPM_GPIO0_WAKEUP_EN>;
+	rockchip,pwm-regulator-config = <0x800001f>;
+};
 &io_domains {
 	status = "okay";
 	vccio0-supply = <&vcc_io>;
@@ -191,7 +208,6 @@
 };
 &gpio0 {
 	i2c-pdn { gpio-hog; gpios = <RK_PB0 GPIO_ACTIVE_HIGH>; output-high; line-name = "i2c-pdn"; };
-	ctp-pwr-en { gpio-hog; gpios = <RK_PB5 GPIO_ACTIVE_HIGH>; output-high; line-name = "ctp-pwr-en"; };
 };
 &gpio2 {
 	key-pdn { gpio-hog; gpios = <RK_PA7 GPIO_ACTIVE_HIGH>; output-high; line-name = "key-pdn"; };
@@ -246,6 +262,8 @@
 			dc_det_adc = <0>;
 		};
 		regulators {
+			/* Retain the stock logic/DDR/IO voltages for RAM and GPIO0 wake.
+			 * LDO2 also supplies eMMC/IO domains; it is not a Wi-Fi switch. */
 			vdd_core: DCDC_REG1 {
 				regulator-name = "vdd_core";
 				regulator-min-microvolt = <712500>;
@@ -282,7 +300,9 @@
 				regulator-min-microvolt = <1800000>;
 				regulator-max-microvolt = <1800000>;
 				regulator-always-on; regulator-boot-on;
-				regulator-state-mem { regulator-on-in-suspend; regulator-suspend-microvolt = <1800000>; };
+				/* RK3308 drops VCM before suspend and recharges on BIAS_STANDBY.
+				 * AC107 restores its dirty regcache after this shared rail returns. */
+				regulator-state-mem { regulator-off-in-suspend; };
 			};
 			vcc_1v8: LDO_REG2 {
 				regulator-name = "vcc_1v8";
@@ -340,12 +360,10 @@
 		interrupts = <RK_PA4 IRQ_TYPE_EDGE_FALLING>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&ctp_irq>;
-		/* st1232.c consumes the unnamed GPIO, not reset-gpios. */
-		gpios = <&gpio2 RK_PA5 GPIO_ACTIVE_LOW>;
 		reset-gpios = <&gpio2 RK_PA5 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vcc_touch>;
 		touchscreen-size-x = <320>;
 		touchscreen-size-y = <320>;
-		wakeup-source;
 	};
 	led-controller@45 {
 		compatible = "awinic,aw2013";
@@ -464,7 +482,8 @@
 	max-frequency = <50000000>;
 	cap-sd-highspeed; cap-sdio-irq;
 	supports-sdio; ignore-pm-notify;
-	non-removable; keep-power-in-suspend;
+	/* The E1 SDIO pre-suspend patch unbinds before power loss, then rescans. */
+	non-removable;
 	no-mmc; no-sd;
 	mmc-pwrseq = <&sdio_pwrseq>;
 };
@@ -477,6 +496,7 @@
 	assigned-clock-rates = <24000000>, <24000000>;
 	uart-has-rtscts;
 	pinctrl-names = "default";
+	/* Native serdev owns RTS as well as CTS; disabled rfkill-bt cannot mux it. */
 	pinctrl-0 = <&uart4_xfer &uart4_cts &uart4_rts>;
 	bluetooth {
 		compatible = "realtek,rtl8723ds-bt";

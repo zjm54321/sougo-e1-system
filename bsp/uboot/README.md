@@ -4,11 +4,12 @@ Build Rockchip `next-dev` (`rk3308_defconfig`, AArch64) for the existing
 stock eMMC Boot1 and trust firmware. No device is flashed by these scripts.
 
 ```sh
-/home/ming/sogou-e1-debian13/scripts/build-uboot.sh
+nix develop --command just uboot debug
 ```
 
-The script enters the requested Nix cross-build environment, copies the source
-tree if needed, applies `patches/*.patch` idempotently, builds `u-boot.bin`, and
+Native `bsp/uboot/meson.build` invokes `bsp/uboot/build.py` in the supplied Nix
+cross-build environment, copies the source tree if needed, applies `patches/*.patch`
+idempotently, builds `u-boot.bin`, and
 packs and verifies `/tmp/opencode/sogou-e1-build/out/uboot.img`.
 
 Default source: `/tmp/opencode/sogou-e1-build/u-boot-rk` (branch `next-dev`, tested

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# Stage 2 persists the profile default before bringing up functionfs.
+while [ ! -f /var/lib/sogou/usb_adb ]; do sleep 0.02; done
+/usr/local/sbin/sogou-usb-gadget apply
+exec sleep 2147483647

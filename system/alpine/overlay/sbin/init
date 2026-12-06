@@ -1,0 +1,39 @@
+#!/bin/sh
+# Stage 1: only filesystem/device/UI prerequisites; network services start in parallel.
+set -eu
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+export LD_LIBRARY_PATH=/opt/sogou/lib
+umask 022
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts -o gid=5,mode=620
+mount -t tmpfs tmpfs /dev/shm -o mode=1777,size=16M
+mount -t tmpfs tmpfs /run -o mode=0755,size=32M
+mount -t tmpfs tmpfs /tmp -o mode=1777,size=32M
+mkdir -p /run/sogou /run/service/.s6-svscan /run/udev
+hostname sogou-e1
+printf 'nameserver 223.5.5.5\nnameserver 1.1.1.1\n' > /run/resolv.conf
+# Seed a udev daemon for partition aliases before handing it to supervision.
+udevd --daemon
+udevadm trigger --action=add --type=subsystems
+udevadm trigger --action=add --type=devices &
+for module in snd-soc-ac107; do
+    modprobe "$module" 2>/dev/null || true
+done
+if ! /usr/local/sbin/sogou-data-state; then
+    echo "Cannot mount persistent /data; refusing a boot with lost user state." > /dev/console
+    exec /bin/sh < /dev/console > /dev/console 2>&1
+fi
+udevadm control --exit
+cp -a /etc/s6/services/udevd /etc/s6/services/sogou-bootanim \
+    /etc/s6/services/sogou-m3-ui /run/service/
+cp -a /etc/s6/scan/. /run/service/.s6-svscan/
+/usr/local/sbin/sogou-audio-init
+if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
+    printf '0\n' > /sys/class/graphics/fbcon/cursor_blink
+fi
+dmesg -n 1
+/usr/local/sbin/sogou-stage2 &
+exec s6-svscan /run/service

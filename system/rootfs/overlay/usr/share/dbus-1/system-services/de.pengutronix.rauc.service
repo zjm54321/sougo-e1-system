@@ -1,5 +1,0 @@
-[D-BUS Service]
-Name=de.pengutronix.rauc
-Exec=/usr/bin/rauc --mount=/run/rauc/mnt service
-User=root
-SystemdService=rauc.service

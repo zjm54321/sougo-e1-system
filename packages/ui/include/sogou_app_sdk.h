@@ -448,9 +448,9 @@ typedef struct SogouAppDescriptor {
 typedef const SogouAppDescriptor *(*sogou_app_entry_fn)(void);
 #define SOGOU_APP_ENTRY_SYMBOL "sogou_app_entry"
 
-/* Extended SogouOS 1.0 hardware/service contracts. All calls are host-safe:
+/* Extended hardware/service contracts. All calls are host-safe:
  * smoke mode changes in-memory state without touching hardware/service files. */
-#define SOGOU_OS_NAME "SogouOS 1.0"
+#define SOGOU_OS_NAME "Alpine Linux"
 #ifndef SOGOU_BUILD_ID
 #define SOGOU_BUILD_ID "SE1A.unversioned"
 #endif

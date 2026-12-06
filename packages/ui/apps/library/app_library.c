@@ -71,7 +71,8 @@ static void format_duration(char *buf, size_t sz, uint32_t sec)
 static const char *recording_title(const hw_recording_item_t *item, char *title, size_t size)
 {
     int y, m, d, h, min, sec;
-    if(sscanf(item->filename, "REC_%4d%2d%2d_%2d%2d%2d", &y, &m, &d, &h, &min, &sec) == 6 &&
+    if((sscanf(item->filename, "REC_%4d%2d%2d_%2d%2d%2d", &y, &m, &d, &h, &min, &sec) == 6 ||
+        sscanf(item->filename, "MIN_%4d%2d%2d_%2d%2d%2d", &y, &m, &d, &h, &min, &sec) == 6) &&
        y >= 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31 &&
        h >= 0 && h < 24 && min >= 0 && min < 60 && sec >= 0 && sec < 60) {
         snprintf(title, size, "%04d-%02d-%02d %02d:%02d", y, m, d, h, min);
@@ -442,7 +443,9 @@ static void open_detail_page(lib_ctx_t *ctx, int idx)
     format_duration(dur_buf, sizeof(dur_buf), it->duration_sec);
     ctx->detail_lbl_dur = lv_label_create(trow);
     char detail_meta[48];
-    snprintf(detail_meta, sizeof(detail_meta), "%s · %.1f MB", dur_buf, (double)it->size_bytes / 1048576.0);
+    snprintf(detail_meta, sizeof(detail_meta), "%s%s · %.1f MB",
+             strncmp(it->filename, "MIN_", 4) == 0 ? "极简 · " : "",
+             dur_buf, (double)it->size_bytes / 1048576.0);
     lv_label_set_text(ctx->detail_lbl_dur, detail_meta);
     lv_obj_set_style_text_font(ctx->detail_lbl_dur, &font_cjk_14, 0);
     lv_obj_set_style_text_color(ctx->detail_lbl_dur, th->on_surface_variant, 0);
@@ -653,7 +656,9 @@ static void rebuild_list_now(lib_ctx_t *ctx)
         format_duration(dur_buf, sizeof(dur_buf), it->duration_sec);
         lv_obj_t *dlbl = lv_label_create(sub_row);
         char metadata[48];
-        snprintf(metadata, sizeof(metadata), "%s · %.1f MB", dur_buf, (double)it->size_bytes / 1048576.0);
+        snprintf(metadata, sizeof(metadata), "%s%s · %.1f MB",
+                 strncmp(it->filename, "MIN_", 4) == 0 ? "极简 · " : "",
+                 dur_buf, (double)it->size_bytes / 1048576.0);
         lv_label_set_text(dlbl, metadata);
         lv_obj_set_style_text_font(dlbl, &font_cjk_14, 0);
         lv_obj_set_style_text_color(dlbl, is_this ? th->primary : th->on_surface_variant, 0);

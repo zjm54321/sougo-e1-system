@@ -1,0 +1,7 @@
+Port 22
+PermitRootLogin yes
+PasswordAuthentication yes
+UsePAM no
+AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys
+Subsystem sftp internal-sftp
+PidFile /run/sshd.pid

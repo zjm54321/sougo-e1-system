@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+while ! dbus-send --system --type=method_call --print-reply \
+    --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames >/dev/null 2>&1; do
+    sleep 0.05
+done
+exec "$@"

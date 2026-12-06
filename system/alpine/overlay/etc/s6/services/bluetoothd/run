@@ -1,0 +1,3 @@
+#!/bin/sh
+rfkill unblock bluetooth
+exec /usr/local/sbin/sogou-wait-dbus /usr/lib/bluetooth/bluetoothd -n

@@ -45,9 +45,9 @@ A player needs only one 204800-byte decoded frame plus the compressed frame.
 Regenerate and validate without Python dependencies:
 
 ```sh
-python3 /home/ming/sogou-e1-debian13/bsp/assets/boot_logo/export_boot_anim.py \
+python3 bsp/assets/boot_logo/export_boot_anim.py \
   --source /tmp/opencode/render_boot_exact.html \
-  --output /home/ming/sogou-e1-debian13/bsp/assets/boot_logo/boot_anim.sba
+  --output bsp/assets/boot_logo/boot_anim.sba
 ```
 
 The exporter uses one headless `google-chrome` process, decodes all 118 frames,

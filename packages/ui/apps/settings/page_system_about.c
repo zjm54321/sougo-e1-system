@@ -516,7 +516,9 @@ void settings_open_ota(settings_ctx_t *ctx)
     lv_obj_set_flex_flow(meta, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(meta, 2, 0);
     make_lbl(meta, bi.os_name[0]  ? bi.os_name  : SOGOU_OS_NAME,  &font_cjk_16, th->on_surface);
-    make_lbl(meta, bi.build_id[0] ? bi.build_id : SOGOU_BUILD_ID, &font_cjk_14, th->on_surface_variant);
+    lv_obj_t *bid = make_lbl(meta, bi.build_id[0] ? bi.build_id : SOGOU_BUILD_ID, &font_cjk_14, th->on_surface_variant);
+    lv_obj_set_width(bid, LV_PCT(100));
+    lv_label_set_long_mode(bid, LV_LABEL_LONG_DOT);
 
     st->status_lbl = make_lbl(hero, "", &font_cjk_16, th->on_surface);
     lv_obj_set_width(st->status_lbl, LV_PCT(100));
