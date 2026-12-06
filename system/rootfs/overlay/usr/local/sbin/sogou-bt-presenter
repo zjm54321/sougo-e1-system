@@ -236,24 +236,40 @@ class Presenter:
         self.battery.reader = self.battery_value
         # Device information for the BLE HID peripheral.
         characteristic(information, 0, "2a50", ["read"], bytes.fromhex("02 07 22 18 00 00 01"))
-        objects = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
-        adapter = next(
-            (path for path, interfaces in objects.GetManagedObjects().items()
-             if "org.bluez.GattManager1" in interfaces and "org.bluez.LEAdvertisingManager1" in interfaces),
-            None,
-        )
-        if adapter is None:
-            raise RuntimeError("no BlueZ adapter with GATT server and LE advertising support")
-        self.adapter = bus.get_object("org.bluez", adapter)
-        self.manager = dbus.Interface(self.adapter, "org.bluez.LEAdvertisingManager1")
-        self.gatt_manager = dbus.Interface(self.adapter, "org.bluez.GattManager1")
+        self.adapter = self.manager = self.gatt_manager = None
         self.registered = self.registration_pending = self.advertisement_pending = False
-        glib.idle_add(self.register_application)
+        glib.idle_add(self.configure_adapter)
         glib.timeout_add(30, self.poll)
         glib.timeout_add_seconds(15, self.update_battery)
 
+    def configure_adapter(self) -> bool:
+        """Wait in the event loop for serdev firmware upload and hci0 probing."""
+        try:
+            objects = self.dbus.Interface(
+                self.bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager",
+            )
+            interfaces = objects.GetManagedObjects().get("/org/bluez/hci0", {})
+            if not all(name in interfaces for name in (
+                "org.bluez.GattManager1", "org.bluez.LEAdvertisingManager1",
+            )):
+                logging.info("waiting for /org/bluez/hci0 GATT/LE support")
+                self.glib.timeout_add_seconds(3, self.configure_adapter)
+                return False
+            self.adapter = self.bus.get_object("org.bluez", "/org/bluez/hci0")
+            self.manager = self.dbus.Interface(self.adapter, "org.bluez.LEAdvertisingManager1")
+            self.gatt_manager = self.dbus.Interface(self.adapter, "org.bluez.GattManager1")
+        except self.dbus.DBusException as exc:
+            logging.warning("adapter not ready: %s", exc)
+            self.glib.timeout_add_seconds(3, self.configure_adapter)
+            return False
+        logging.info("presenter adapter ready on /org/bluez/hci0")
+        self.glib.idle_add(self.register_application)
+        return False
+
     def register_application(self) -> bool:
         """Let BlueZ call GetManagedObjects while registration is outstanding."""
+        if self.gatt_manager is None:
+            return False
         self.registration_pending = True
 
         def ready():
@@ -403,7 +419,7 @@ class Presenter:
                 except OSError:
                     pass
                 self.buffers[fd] = b""
-        if not active:
+        if not active or not self.registered:
             for fd in list(self.grabbed):
                 try:
                     fcntl.ioctl(fd, EVIOCGRAB, 0)

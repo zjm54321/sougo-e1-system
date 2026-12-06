@@ -1,11 +1,43 @@
 #!/bin/sh
 # Runs at the very final stage of systemd-shutdown right before PMIC poweroff/reboot.
-# Turns off all LEDs cleanly and fires one crisp 95ms completion vibration on GPIO0_C0 / gpio-vibrator.
+# One final 220ms pulse. This hook is the sole power-off/reboot haptic owner.
+case "$1" in poweroff|reboot) ;; *) exit 0 ;; esac
 for led in /sys/class/leds/*; do
     [ -w "$led/trigger" ] && printf 'none\n' > "$led/trigger" 2>/dev/null || true
     [ -w "$led/brightness" ] && printf '0\n' > "$led/brightness" 2>/dev/null || true
 done
-if [ -x /usr/local/sbin/sogou-led-haptic ]; then
-    /usr/local/sbin/sogou-led-haptic haptic final >/dev/null 2>&1 || true
-fi
+/usr/bin/python3 - <<'PY'
+import fcntl
+import glob
+import os
+import struct
+import time
+
+try:
+    marker = os.open("/run/sogou-final-haptic.done", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+except FileExistsError:
+    raise SystemExit(0)
+os.close(marker)
+for path in sorted(glob.glob("/dev/input/event*")):
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    except OSError:
+        continue
+    try:
+        # Native Linux ff_effect: 14-byte header, union aligned to pointer size.
+        union_offset = 16 if struct.calcsize("P") == 8 else 14
+        effect_size = 48 if union_offset == 16 else 44
+        effect = bytearray(effect_size)
+        struct.pack_into("=HhHHHHH", effect, 0, 0x50, -1, 0, 0, 0, 220, 0)
+        struct.pack_into("=HH", effect, union_offset, 0xffff, 0xffff)
+        fcntl.ioctl(fd, 0x40004580 | (effect_size << 16), effect, True)  # EVIOCSFF
+        effect_id = struct.unpack_from("=h", effect, 2)[0]
+        os.write(fd, struct.pack("@llHHi", 0, 0, 0x15, effect_id, 1))  # EV_FF, one play
+        time.sleep(0.220)
+        break
+    except OSError:
+        continue
+    finally:
+        os.close(fd)
+PY
 exit 0

@@ -8,6 +8,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import gen_gpt
@@ -37,7 +38,12 @@ def file_hash(path: Path) -> str:
 def main() -> int:
     """Generate GPT pair and portable Windows flasher plan."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("/tmp/opencode/sogou-e1-build/out"))
+    repo_root = Path(__file__).resolve().parents[2]
+    work_dir = Path(os.environ.get("SOGOU_WORK_DIR") or os.environ.get("BUILD") or repo_root / ".work")
+    out_dir = Path(os.environ.get("SOGOU_OUT_DIR") or (
+        work_dir / "out" if os.environ.get("SOGOU_WORK_DIR") or os.environ.get("BUILD") else repo_root / "out"
+    ))
+    parser.add_argument("--out", type=Path, default=out_dir)
     parser.add_argument("--flasher", type=Path, default=Path(__file__).resolve().parent)
     args = parser.parse_args()
     out = args.out.resolve()

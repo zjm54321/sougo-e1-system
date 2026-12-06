@@ -129,12 +129,88 @@ def connect(ssid: str, password: str | None) -> dict:
     return {"ok": True, "message": "Connected", "ip": ip_address()}
 
 
+def details(ssid: str | None = None) -> dict:
+    """Return live link details and the saved profile's MAC policy without scanning."""
+    result = status()
+    active_ssid = result["ssid"]
+    selected = ssid or result["ssid"]
+    result.update(
+        ssid=selected, signal_dbm=None, frequency_mhz=None, security=None,
+        ipv4=[], gateway=None, dns=[], mac=None, mac_mode="permanent",
+    )
+    if selected != active_ssid:
+        result.update(connected=False, ip=None, signal=None)
+    for uuid, device in rows("UUID,DEVICE", "connection", "show", "--active"):
+        if device == IFACE and (ssid is None or profile_ssid(uuid) == ssid):
+            result["profile_uuid"] = uuid
+            break
+    if "profile_uuid" not in result and selected:
+        profiles = saved_profiles().get(selected, [])
+        if profiles:
+            result["profile_uuid"] = profiles[0]
+    if "profile_uuid" in result:
+        policy = nmcli("-e", "no", "-g", "802-11-wireless.cloned-mac-address",
+                       "connection", "show", "uuid", result["profile_uuid"])
+        result["cloned-mac-address"] = policy or "permanent"
+        result["mac_mode"] = "random" if policy in ("random", "stable", "stable-ssid") else "permanent"
+    else:
+        result["cloned-mac-address"] = "permanent"
+    for in_use, ap_ssid, freq, security in rows(
+        "IN-USE,SSID,FREQ,SECURITY", "device", "wifi", "list", "ifname", IFACE, "--rescan", "no",
+    ):
+        if ap_ssid == selected and (in_use == "*" or result["security"] is None):
+            result["frequency_mhz"] = int(freq.split()[0]) if freq.split() and freq.split()[0].isdigit() else None
+            result["security"] = "open" if security in ("", "--") else security
+            if in_use == "*":
+                break
+    if result["connected"] and selected == active_ssid:
+        result["ipv4"] = nmcli("-e", "no", "-g", "IP4.ADDRESS", "device", "show", IFACE).splitlines()
+        gateway = nmcli("-e", "no", "-g", "IP4.GATEWAY", "device", "show", IFACE)
+        result["gateway"] = gateway if gateway not in ("", "--") else None
+        result["dns"] = nmcli("-e", "no", "-g", "IP4.DNS", "device", "show", IFACE).splitlines()
+        result["mac"] = nmcli("-e", "no", "-g", "GENERAL.HWADDR", "device", "show", IFACE)
+        # The active wpa_supplicant reports actual dBm, unlike nmcli's
+        # percentage quality. Debian's service exposes this control socket.
+        try:
+            link = subprocess.run(
+                ["/usr/sbin/wpa_cli", "-p", "/run/wpa_supplicant", "-i", IFACE, "signal_poll"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return result
+        if link.returncode == 0:
+            for line in link.stdout.splitlines():
+                key, _, value = line.partition("=")
+                if key == "RSSI" and value.lstrip("-").isdigit():
+                    result["signal_dbm"] = int(value)
+                elif key == "FREQUENCY" and value.isdigit():
+                    result["frequency_mhz"] = int(value)
+    return result
+
+
+def mac_mode(ssid: str, mode: str) -> dict:
+    """Persist MAC policy for an SSID and reconnect an active profile to apply it."""
+    profiles = saved_profiles().get(ssid)
+    if not profiles:
+        raise RuntimeError(f"no saved profile for {ssid}")
+    active = {uuid for uuid, device in rows("UUID,DEVICE", "connection", "show", "--active") if device == IFACE}
+    for uuid in profiles:
+        nmcli("connection", "modify", "uuid", uuid, "802-11-wireless.cloned-mac-address", mode)
+        if uuid in active:
+            nmcli("connection", "up", "uuid", uuid, "ifname", IFACE, wait=35)
+    return {"ok": True, "ssid": ssid, "mac_mode": mode, "cloned-mac-address": mode}
+
+
 def main() -> int:
     """Dispatch one CLI command; runtime failures also return JSON."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
     commands.add_parser("scan")
+    commands.add_parser("details").add_argument("ssid", nargs="?")
+    mac = commands.add_parser("mac-mode")
+    mac.add_argument("ssid")
+    mac.add_argument("mode", choices=("random", "permanent"))
     join = commands.add_parser("connect")
     join.add_argument("ssid")
     join.add_argument("password", nargs="?")
@@ -149,6 +225,10 @@ def main() -> int:
                 result = status()
             case "scan":
                 result = scan()
+            case "details":
+                result = details(args.ssid)
+            case "mac-mode":
+                result = mac_mode(args.ssid, args.mode)
             case "connect":
                 result = connect(args.ssid, args.password)
             case "toggle":

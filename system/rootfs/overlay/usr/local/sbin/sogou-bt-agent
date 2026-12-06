@@ -141,22 +141,35 @@ def main() -> int:
             owner_changed, signal_name="NameOwnerChanged", dbus_interface="org.freedesktop.DBus",
             bus_name="org.freedesktop.DBus", arg0=BLUEZ,
         )
-        objects = dbus.Interface(bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
-        path = next((path for path, ifaces in objects.GetManagedObjects().items() if ADAPTER in ifaces), None)
-        if path is None:
-            raise RuntimeError("no BlueZ adapter")
-        props = dbus.Interface(bus.get_object(BLUEZ, path), PROPERTIES)
         agent = PairingAgent(bus, AGENT_PATH)
         manager = dbus.Interface(bus.get_object(BLUEZ, "/org/bluez"), f"{BLUEZ}.AgentManager1")
         manager.RegisterAgent(AGENT_PATH, "DisplayYesNo")
         manager.RequestDefaultAgent(AGENT_PATH)
-        props.Set(ADAPTER, "Alias", dbus.String("Sogou E1"))
-        props.Set(ADAPTER, "Powered", dbus.Boolean(True))
-        props.Set(ADAPTER, "Pairable", dbus.Boolean(True))
-        props.Set(ADAPTER, "Discoverable", dbus.Boolean(True))
+        objects = dbus.Interface(bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+        configured = set()
+
+        def configure_adapters() -> bool:
+            """BlueZ starts before serdev firmware upload creates the adapter."""
+            try:
+                adapters = {path for path, ifaces in objects.GetManagedObjects().items() if ADAPTER in ifaces}
+                configured.intersection_update(adapters)
+                for path in adapters - configured:
+                    props = dbus.Interface(bus.get_object(BLUEZ, path), PROPERTIES)
+                    props.Set(ADAPTER, "Alias", dbus.String("Sogou E1"))
+                    props.Set(ADAPTER, "Powered", dbus.Boolean(True))
+                    props.Set(ADAPTER, "Pairable", dbus.Boolean(True))
+                    props.Set(ADAPTER, "Discoverable", dbus.Boolean(True))
+                    configured.add(path)
+                    logging.info("adapter ready on %s (Sogou E1)", path)
+            except dbus.DBusException as exc:
+                logging.warning("adapter not ready: %s", exc)
+            return True
+
+        configure_adapters()
+        GLib.timeout_add_seconds(3, configure_adapters)
         for signum in (signal.SIGINT, signal.SIGTERM):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, loop.quit)
-        logging.info("default agent ready on %s (Sogou E1)", path)
+        logging.info("default agent registered; waiting for Bluetooth adapters")
         loop.run()
         if not lost_bluez:
             manager.UnregisterAgent(AGENT_PATH)

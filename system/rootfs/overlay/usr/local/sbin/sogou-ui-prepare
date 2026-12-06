@@ -4,8 +4,6 @@ if [ -w /sys/class/graphics/fbcon/cursor_blink ]; then
     printf '0\n' > /sys/class/graphics/fbcon/cursor_blink || true
 fi
 dmesg -n 1 2>/dev/null || true
-# ExecStartPre children are killed before ExecStart: apply the tiny battery
-# restore synchronously, leaving only codec warm-up on the background route.
-/usr/local/sbin/sogou-audio-init --battery-only
-# Keep codec warm-up out of the Watch Face startup path.
-/usr/local/sbin/sogou-audio-init </dev/null >/dev/null 2>&1 &
+# Apply kernel battery policy and ALSA mixer baseline synchronously so systemd
+# does not kill a background child on ExecStartPre exit (takes ~30 ms).
+/usr/local/sbin/sogou-audio-init

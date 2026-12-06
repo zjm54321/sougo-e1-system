@@ -7,6 +7,7 @@ After=bluetooth.service sogou-bt-agent.service sogou-m3-ui.service
 PartOf=bluetooth.service
 
 [Service]
+# Adapter readiness is retried inside the GLib loop, not by failed service starts.
 MemoryMax=48M
 Type=simple
 ExecStart=/usr/local/sbin/sogou-bt-presenter

@@ -3,13 +3,13 @@
 After the modular UI build finishes, run:
 
 ```sh
-bash /home/ming/sogou-e1-debian13/scripts/pack-ab-images.sh --build-rootfs
+bash scripts/pack-ab-images.sh --build-rootfs
 ```
 
 This clean-builds Debian, installs the UI executable, shared library and `apps/`,
 then packs A/B images, signs the bundle and generates the hash-pinned flash plan.
-Outputs in `/tmp/opencode/sogou-e1-build/out/` include `rootfs_a.img`,
-`uboot_env.img`, `sogou-e1-debian13-v3.raucb`, and
+Outputs in repo-relative `out/` (or `$SOGOU_OUT_DIR`) include `rootfs_a.img`,
+`uboot_env.img`, `sogou-e1-<build-id>.raucb`, and
 `sogou-e1-debian13-v3-windows.zip`. `rootfs.img` remains a legacy build alias.
 Extract the Windows ZIP; its explicit file set excludes signing private keys.
 The existing Debian launcher now defaults to `plans/debian13_ab.json`.

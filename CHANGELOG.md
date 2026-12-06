@@ -1,109 +1,118 @@
-# Changelog
+# 更新日志 (Changelog)
 
-All notable changes to **SogouOS** for **Sogou E1 (RK3308B)** are documented in this file.
+本文档记录 **搜狗 E1 (RK3308B)** **SogouOS** 系统的全部重要版本变更。
 
-Build IDs follow an Android-inspired format: `SE1A.YYMMDD.NNN` (`SE1A` = Sogou E1 Series A, `YYMMDD` = build date, `NNN` = incremental release number).
+构建版本号采用类 Android 格式：`SE1A.YYMMDD.NNN`（`SE1A` = 搜狗 E1 A 系列，`YYMMDD` = 构建日期，`NNN` = 当日递增序号）。
+
+---
+
+## [SE1A.261205.004] - 2026-12-05 (SogouOS 1.0)
+
+### 硬件底层与实机根因修复
+- **永久锁定屏幕真色与原版齿轮 Loader 图标**：恢复并锁定 `ST7796S MADCTL 0x1000148` 与全 10 张无损标准 RGB 24-bit BMP（零红蓝互换补偿），并从定稿 `logo_loader_preview.png` 完整还原 Android Fastboot 风格四色麦克风内嵌双齿轮 `LOADER` 画面。
+- **蓝牙 32.768 kHz 时钟保活与服务健壮化**：在 `sdio-pwrseq` 挂接 `clocks = <&rk816 1>; clock-names = "ext_clock";` 保活 `rk816-clkout2`，彻底解决移除 `clk_ignore_unused` 后 `ttyS4 Break interrupt` 导致的蓝牙失联；`sogou-bt-presenter` 改为平滑等待 `hci0` 就绪。
+- **插电欠压卡死 & 离线充电彻底修复**：
+  - `rk816_battery.c` 平滑充电改为步进调节电池充电电流（`CHRG_CUR_SEL`），不再把 `USB_CTRL_REG` 整机 `VBUS→VCC_SYS` 总输入限流卡死至 450 mA，杜绝高电量限充触发整机欠压花屏卡死。
+  - 修复 U-Boot 早期内置 EVB FDT 无 RK816 节点导致跳过读取 `DATA18 (0xF2)` 的缓存缺陷，补齐内核 DTB 载入后重试与 MCU 8080 离线充电单帧同步。
+- **扬声器功放 `gpio-5` 恢复满音量与 96 kHz 降噪**：为 `rk3308_codec.c` 补齐绑定 `"Playback"` 流的 `DAC` DAPM widget，使 `Speaker` 路由真正拉高 `gpio-5 (spk-con)`；`sogou-audio-dsp` 为 `96 kHz --nr on` 增加 96k↔48k RNNoise 降噪（底噪压制 `-61.6 dB`，`--nr off` 仍保留 30 kHz 超声无损），UI 录放自检加 `audio_mutex` 串行锁避免连续测试冲突。
+- **极简模式 3 秒息屏断录修复**：移除 `sogou_minimal.c` 中会卡死 RK3308 VOP 的 `FBIOBLANK(FB_BLANK_POWERDOWN)`，并将 `/data` 挂载改为动态扫描 `PARTNAME=data`（兼容 `mmcblk0`/`mmcblk1`）。
+- **灯效与退出震动收尾**：修复硬件自检灯效测试遗漏底部红灯（`key = 255`）；移除重启 / Loader / 极简模式的前置确认与 `80 ms` 预震脉冲，全系统统一仅保留断电/重启前最后一次单脉冲长震。
+
+---
+
+## [SE1A.261205.003] - 2026-12-05 (SogouOS 1.0)
+
+### 核心修复与硬件底层
+- **修复蓝牙 `ttyS4` 固件下载帧错误 (`Frame error / 0xfc20`)**：在设备树 `&uart4` 显式将 `SCLK_UART4` 时钟源锁定至 `xin24m`（24 MHz，`base_baud = 1500000` 零误差），彻底消除开机探测 `81.25 MHz` 与运行时 `24 MHz` 错配导致的蓝牙失联；同步修复 `sogou-bt-agent.service` 启动失败问题。
+- **修复 `/etc/fw_env.config` 盘符漂移导致 `rauc status` 异常**：将 U-Boot 环境变量路径从硬编码 `/dev/mmcblk0` 改为稳定的分区标签 `/dev/disk/by-partlabel/uboot_env`，彻底免疫 `mmcblk0`/`mmcblk1` 枚举顺序变化。
+- **修复插电卡死与离线充电判定**：
+  - 在 `rk816_battery.c` 中将 `power_supply_changed()` 移出 `charge_lock` 锁外，仅在充电使能或限流档位实际变化时写寄存器，并在 UI HAL 线程中将 I2C 灯效写入移出主互斥锁，彻底杜绝插拔充电线界面卡死。
+  - 改用 RK816 电池供电保持的 RTC 暂存寄存器标记干净关机，解决断电后 SoC `GRF_OS_REG0` 掉电清零及 `POR` 复位位导致的关机插电误开机问题，确保关机插电稳定进入离线充电模式。
+- **修复屏幕偏色与还原原版 Loader 图标**：Linux 设备树恢复 `ST7796S MADCTL 0x1000140`（标准 RGB），Linux 界面恢复纯正 Pixel 蓝；U-Boot 24-bit BMP（含开机 Logo、充电动画及用户定稿的 Android Fastboot 风格四色麦克风 `LOADER` 图标）按 VOP Lite 通道补偿打包，实现 U-Boot 与 Linux 双端色彩完全准确。
+- **消除剩余扬声器爆音与恢复硬件呼吸灯**：优化 RK3308B Rev-B 模拟偏置与功放使能时序；恢复 `key_led` 200 Hz PWM 录音呼吸灯 / 索尼式暂停双闪及 AW2015 硬件充电琥珀呼吸灯效。
+- **关机震动精简**：移除 `sogou-shutdown-haptic.service` 及点击「关机」时的前置震动，仅保留断电前最后时刻 `sogou-final-haptic` 单次干脆长震（220 ms）。
+- **WLAN 开机自动连接优化**：配置 `wifi.scan-rand-mac-address=no` 避免开机扫描阶段重置 MAC 影响自动回连。
+
+### 界面交互、音频与极简模式
+- **消除开机动画与主界面交替闪烁**：将 `BOOTANIM_WAIT_MAX_MS` 调整至 `8000 ms`，确保 `sogou-m3-ui` 严格等待 `sogou-bootanim` 退场完毕后再接管 `/dev/fb0`。
+- **重做 Material Design 3 动效与跟手体验**：移除返回上一页时错误的二次回弹/重缩放动画；实现表盘↔状态卡、录音主界面↔录音设置、以及全系统左缘右滑返回的 1:1 实时跟手水平滑动动效，统一应用打开与返回曲线。
+- **官方 Android 16 / Wear OS 6 风格 WLAN 设置页与经典键盘**：更名为「WLAN / 启用 WLAN」，新增「当前已连接」详情页（信号强度 dBm、频率、安全性、网络类型、IP、网关、DNS，以及「设备固定 MAC / 随机 MAC」切换与断开/忘记网络）；「可用网络」自动过滤已连接热点；恢复规整好用的经典迷你 QWERTY 密码键盘。
+- **录音机规格与单人定向增益校准**：默认采样规格升级为 **96 kHz**（排序 `96k | 48k | 16k`），清晰标注「同时保存原始8麦（额外存一份 8 通道无损原声）」；在 DSP 中对顶部 AC107 双麦施加 `-18 dB` 增益对齐，消除单人定向电平顶格失真。
+- **省电模式最低亮度**：省电模式开启时屏幕自动调至 **1%** 可见最低亮度。
+- **极简模式 (`sogou-minimal`) 升级**：内置 16×16 点阵像素中文字库（全中文像素风界面）；录音期间 3 秒息屏省电后保持底部红色录音灯常亮（暂停双闪），随时直观确认录音状态。
 
 ---
 
 ## [SE1A.261205.002] - 2026-12-05 (SogouOS 1.0)
 
-### Changed & Optimized
-- **Kernel-Native RK816 Battery Protection (`rk816_battery.c`)**: moved `charge_control_end_threshold` (`80/90/98/100%`, `5%` hysteresis), stepped `smooth_charge` (`450..1250 mA`), AC+USB+DC detection, and 3-sample `<= 3%` critical `orderly_poweroff()` directly into the kernel driver; removed resident Python `sogou-battery-guard.service`.
-- **Built-in C LED & Haptics (`libm3/hw_hal.c`)**: replaced per-tap Python forks with direct C `EVIOCSFF` rumble (distinct 3-tier ERM durations: `轻 20ms / 中 42ms / 强 80ms`) and sysfs LED control.
-- **RK3308 Cortex-A35 Hardware Compilation**: enabled `-march=armv8-a+crc+crypto -mtune=cortex-a35 -O3 -flto` across LVGL SystemUI, app plugins, 8-mic DSP, RNNoise, bootanim, and Minimal Mode.
-- **Boot Animation & UX Polish**: calmed idle boot-animation loop to `25 fps + 240 ms` rest (`50 fps` outro), added M3 Expressive transitions across pages, moved `设置` to the bottom of App Launcher, moved Quick Settings Brightness slider to the top with tile long-press jumping to Settings subpages, added Watch Face Wi-Fi/BT icons & functional `电量百分比` toggle, auto-restored Hardware Lab LED test after 2s, and showed exact `Debian 13.8 (Trixie)` + full kernel build info in `关于本机 → 版本`.
-- **Recorder & Library Overhaul**: Recorder opens in Standby (never auto-records on launch), supports swipe-left Settings (`场景模式` / `采样规格 16k/48k/96kHz` / `双份保存` raw 8-channel + AI-denoised WAV), fixes live DOA perimeter indicator and prevents recording system beeps; Library formats clean date/time titles and preserves file size alongside marker badges.
+### 架构升级与优化
+- **内核级 RK816 电池保护 (`rk816_battery.c`)**：将 `charge_control_end_threshold`（`80/90/98/100%`、`5%` 迟滞）、分段 `smooth_charge`（`450..1250 mA`）、AC+USB+DC 识别及连续 3 次 `<= 3%` 触发 `orderly_poweroff()` 全部内置到内核驱动，移除常驻 Python 守护 `sogou-battery-guard.service`。
+- **C 原生灯效与线性/马达震动 (`libm3/hw_hal.c`)**：以 C 直接调用 `EVIOCSFF` 与 sysfs LED 替代每次按键 fork Python 脚本，提供 3 档区分明显的 ERM 震感（`轻 20ms / 中 42ms / 强 80ms`）。
+- **RK3308 Cortex-A35 专属编译优化**：全量启用 `-march=armv8-a+crc+crypto -mtune=cortex-a35 -O3 -flto` 编译 LVGL SystemUI、各 App 插件、8 麦 DSP、RNNoise、开机动画与极简模式。
+- **界面与功能打磨**：开机动画循环放缓至 `25 fps + 240 ms` 节奏停顿；控制中心亮度条置顶并支持长按磁贴直达设置二级页；应用列表「设置」置底；表盘集成 WLAN/蓝牙图标与电量百分比开关；录音机改为待机进入并支持左滑打开录音设置（场景、采样率、8 轨原声同录）；关于本机准确展示 `Debian 13.8 (Trixie)` 与完整内核信息。
 
-### Fixed
-- **Hardware RGB/BGR True Color (`ST7796S MADCTL 0x48`)**: flipped hardware BGR bit in `bsp/kernel/dts/rk3308-sogou-e1.dts` and restored all 10 boot/loader/charging BMPs to lossless standard RGB (`0` pixel diff vs source PNGs), fixing Pixel Blue rendering as Red.
-- **Zero-Pop Speaker Audio (`rk3308_codec.c`)**: matched factory VCM/`DAC_ANALOG` bias retention across idle transitions (tearing down only on suspend/shutdown after PA mute) + `150ms` PA turn-on delay + removed boot `aplay` warm-up pop.
-- **Deterministic Offline Charging Entry**: stamped `BOOT_CHARGING` (`0x5242c30b`) into RK3308 GRF `OS_REG0` during RK816 poweroff prepare; U-Boot enters offline charging reliably on cable plug-in and boots Linux only on long-press Power.
-- **Bluetooth `ttyS4` Firmware Download under `CPU_SLEEP`**: added 100 µs PM QoS around `h5_btrtl_setup()` in `hci_uart.ko`.
-- **Sleep-Hang (`睡死`) & Minimal Mode Spinner Deadlock**: removed `FBIOBLANK(FB_BLANK_POWERDOWN)` before `PM: suspend (deep)`, switched reboot/poweroff to `--no-block` + `TimeoutStopSec=3s`, and made U-Boot `sogou_mode=minimal` strictly one-shot.
+### 问题修复
+- **息屏睡死与极简模式卡死修复**：移除深休眠前的 `FBIOBLANK(FB_BLANK_POWERDOWN)` 防止与 VOP 死锁；重启/关机切为 `--no-block` + `TimeoutStopSec=3s`；U-Boot `sogou_mode=minimal` 严格一次性生效。
+- **蓝牙与音频底层改进**：在 `hci_uart` `h5_btrtl_setup()` 增加 100 µs PM QoS；RK3308B Rev-B 模拟偏置空闲保活并移除开机测试音。
 
 ---
 
 ## [SE1A.261205.001] - 2026-12-05 (SogouOS 1.0)
 
-### Added
-- **Wear OS 6 / Android 16 Material 3 Expressive 8-Section Settings**:
-  - `网络与互联网` (Wi-Fi toggle, scan, mini-keyboard password input)
-  - `已连接的设备` (Bluetooth toggle, `配对新设备` with `DisplayYesNo` 6-digit passkey confirmation overlay, paired device management, USB 3+1 selector: `仅充电` / `文件传输` / `用作电脑音频` + independent persistent `USB 调试 (ADB)` switch)
-  - `提示音和震动` (`响铃 / 震动 / 静音`, volume slider, 3-level haptic strength `轻 / 中 / 强`, per-event sound & haptic toggles)
-  - `显示` (brightness slider, auto-lock timeout `15s / 30s / 1m / 2m`, `录音时永不锁屏`, 4–6 digit circular PIN lock screen, 3 OLED dark themes)
-  - `存储空间` (segmented usage bar + `录音文件 / 系统 / 其他 / 可用空间` breakdown)
-  - `电池` (progress bar, ETA & live electrical telemetry, power-saver toggle, battery percentage toggle, `80% / 90% / 98%` hardware charge cap + smooth stepped charging)
-  - `系统` (NTP & manual Date/Time, GitHub Releases RAUC A/B OTA updater, independent `SSH 调试` & `USB 调试 (ADB)` switches, Hardware Lab)
-  - `关于本机` (`基本信息`, read-only `版本`, live `设备标识符`)
-- **PID 1 Minimal Mode (`极简模式`)**: Single-process libc-only `/opt/sogou/sogou-minimal` booting on single-core 408 MHz (`maxcpus=1`), unbinding unused Wi-Fi/BT/USB drivers & shutting down AW2015 RGB, raw 8ch 48kHz/24-bit WAV recording, 3s auto screen-off (`FBIOBLANK`) + 5s auto-suspend, one-shot retry-safe `sogou_mode=minimal` U-Boot transition.
-- **Dedicated Bluetooth BLE Presenter App (`翻页笔`)** & **BlueALSA Bluetooth Audio** (`bluealsa.service` A2DP/HFP + async non-blocking `sogou-bt-presenter`).
-- **Dual Build Profiles & CI/CD**: `--profile debug` (`ext4`, SSH/ADB default ON, persistent journald) and `--profile release` (read-only LZ4HC `EROFS`, SSH/ADB default OFF via `sogou-ssh-policy`, Tag-triggered GitHub Actions `.github/workflows/release-ota.yml`).
-- **Deep Power-Saving Optimizations**:
-  - Enabled `CONFIG_ARM_PSCI_CPUIDLE=y`, `CONFIG_CPU_IDLE_GOV_TEO=y`, `CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y`
-  - Removed legacy `clk_ignore_unused` from U-Boot/DTB `bootargs`
-  - Added `FBIOBLANK` (`FB_BLANK_POWERDOWN` / `UNBLANK`) + 15s battery-only automatic `Suspend-to-RAM (deep)` + 250ms screen-off loop throttle
-  - Enabled NetworkManager `wifi.powersave = 3` (RTL8723DS LPS/Deep-LPS)
-  - Removed obsolete 10 Hz `sogou-status-led` polling loop; added `StartLimitBurst` + `MemoryMax` anti-runaway hardening across all daemons.
+### 新增功能
+- **Wear OS 6 / Android 16 Material 3 Expressive 八大模块设置**：涵盖网络与互联网、已连接的设备（含蓝牙 6 位确认码配对弹窗及 USB 3+1 模式）、提示音和震动、显示（含 4–6 位圆形 PIN 锁屏与录音时永不锁屏）、存储空间分类统计、电池保护与预计续航、系统（NTP/手动时间、GitHub Releases 在线 OTA、独立 SSH/ADB 调试开关、硬件实验室）、关于本机。
+- **单进程 PID 1 极简模式 (`极简模式`)**：单核 408 MHz 运行零依赖纯 C 程序 `/opt/sogou/sogou-minimal`，解绑闲置无线与 USB 驱动并硬件断电 AW2015 RGB，直录 8 通道 48 kHz/24-bit WAV，支持 3 秒息屏与 5 秒深休眠。
+- **独立蓝牙 BLE 翻页笔应用 (`翻页笔`) 与 BlueALSA 蓝牙音频**：启用 `bluealsa.service`（A2DP/HFP），修复 `sogou-bt-presenter` 异步 D-Bus 注册。
+- **双编译配置与 GitHub CI/CD**：`--profile debug`（可写 `ext4`，默认开 SSH/ADB）与 `--profile release`（只读 LZ4HC `EROFS`，默认关 SSH/ADB），支持 `SE1A.*` 标签自动构建发布。
+- **深度低功耗优化**：开启 `ARM_PSCI_CPUIDLE`、`TEO` 调度、`schedutil` 调频，移除 `clk_ignore_unused`，开启 Wi-Fi 深度省电与 15 秒电池态自动深休眠。
 
-### Fixed
-- **Charging LED (`AW2015`) stayed dark when plugged in while asleep**: added `"sleep"` to `BATTERY_STATES` in `sogou-led-haptic` so charging amber breathing & full green always show when plugged in, while returning to `< 1 µA` hardware sleep (`GCR = 0x00`) when unplugged.
-- **Boot animation loop seam & black gap**: disabled `CONFIG_FRAMEBUFFER_CONSOLE`, added `rockchip-drm-fbdev-preserve-logo.patch`, fixed `sogou_bootanim.c` `OUTRO=38` (0-pixel diff vs `f000`), and aligned install path to `/opt/sogou/sogou-bootanim`.
-- **Cold-boot speaker hiss**: unified RK3308B Rev-B muted idle path + 20ms silent warm-up in `sogou-audio-init`.
-- **Sleep/wake flash**: switched suspend to synchronous `/sys/power/state = mem` with 700ms post-resume key flush.
-- **RAUC `mark-good` on EROFS Release**: updated `sogou-rauc-mark-good` to accept read-only `erofs` rootfs and not require `ssh.service` to be active.
-- **True OS Z-order overlay & navigation stack**: finger-tracking left-edge swipe-back (removed all top-left `←` buttons), pull-down Quick Settings & pull-up Notifications drawers, Watch Face L/R strictly Tiles, idle `STOP` strictly App Launcher.
+### 问题修复
+- 修复休眠插电时 AW2015 充电灯不亮、开机动画循环接缝与黑屏间隙、冷启动底噪嘶嘶声、休眠唤醒闪屏及 EROFS 下 RAUC `mark-good` 判定。
 
 ---
 
 ## [SE1A.261204.002] - 2026-12-04 (v4.2)
 
-### Fixed
-- **Bluetooth RF Coexistence (`RTL8723DS`)**: patched `rtw8723x.c` to set unprogrammed `rf_board_option = 0x20` (fixing `[Coex is STOPPED]` and restoring BT RSSI from `-90 dBm` to `-2 dBm`, `+88 dB`) + deterministic Wi-Fi MAC `02:53:04:06:33:08`.
-- **Wireless RAUC A/B OTA readiness**: installed `rauc-service` + D-Bus activation and initialized `BOOT_B_LEFT=0` on initial factory flash.
-- **Shutdown audio whine**: added `rockchip-multicodecs-shutdown-mute.patch` (`spk/hp=0` + `40ms` mute delay) and DTS PA mute delays.
-- **Offline charging entry**: patched U-Boot `0004-sogou-e1-offline-charging.patch` for RK816 `ON_SOURCE` & reset status detection and `rk816_battery.c` `CHRG_EN` unplug restore.
-- **UX & Polish**: Double-Tap-to-Wake (`380ms / <=64px`, zero wake vibration, 200ms backlight fade + Watch Face bloom), Sony double-blink paused record LED (`120/120/120/650ms`), calibrated 8-mic bar DOA geometry (`< 0.03°`, zero silence jitter), Wear OS 6 watch-scale typography (`>= 14px` body), removed default USB NCM Ethernet in favor of `MTP + ADB` / `UAC2 + HID + ADB`, fixed `sogou-grow-data` executable bit.
+### 问题修复
+- **蓝牙射频共存 (`RTL8723DS`)**：修补 `rtw8723x.c` 对未烧录 efuse 设定 `rf_board_option = 0x20`（蓝牙 RSSI 由 `-90 dBm` 恢复至 `-2 dBm`，提升 88 dB）并固定 Wi-Fi MAC `02:53:04:06:33:08`。
+- **无线 RAUC A/B OTA 就绪**：补齐 `rauc-service` 与 D-Bus 激活，初始化 `BOOT_B_LEFT=0`。
+- **关机异响与交互细节**：新增功放关机静音补丁、双击亮屏（无唤醒震动 + 200 ms 背光渐亮）、索尼式暂停红灯双闪、8 麦物理几何 DOA 校准及手表级大字号排版；默认 USB 改为 `MTP + ADB`（移除默认 NCM 网卡）。
 
 ---
 
 ## [SE1A.261204.001] - 2026-12-04 (v4.0 / v4.1)
 
-### Fixed
-- **True Power-Off**: fixed inverted `drivers/mfd/rk808.c` guard (`bsp/kernel/drivers/rk816-power-off-prepare.patch`) and disabled `dw_wdt` / `90-watchdog.conf` to eliminate the 30-second ghost reboot after shutdown.
-- **U-Boot & DRM Logo Pipeline**: pre-compensated 24-bit BMP R↔B channel swap for RK3308 VOP Lite MCU-8080 (`logo.bmp`, `logo_kernel.bmp`, `logo_loader.bmp`, `battery_0..5.bmp`, `battery_fail.bmp`), generated pixel-exact Frame-0 `logo.bmp`, added `drm-logo@0` + `route_rgb`, and added U-Boot offline-charging AW2015 amber/green LED control.
-- **Touch & Gesture Arbitrator**: implemented OS-level `lv_indev` drag lock (`> 12px`, 50/50 anti-mistouch swipes with 0 false taps), fixed `KEY_MODE` vs `KEY_MICMUTE` mapping, re-budgeted DWC2 OTG TX FIFOs, and integrated 42 official Google `MaterialSymbolsRounded` glyphs.
-- **Standalone Boot Animation & SystemUI Stability**: built standalone 50 FPS `sogou-bootanim` (`boot_anim.sba`), fixed LVGL deferred view deletion & `m3_attach_ripple` UAF under ASan+UBSan, added U-Boot 180ms first-screen haptic & final shutdown haptic.
+### 问题修复
+- **彻底真关机**：修复 `drivers/mfd/rk808.c` 关机条件反转并禁用 `dw_wdt`，消除关机 30 秒后幽灵重启。
+- **防误触手势仲裁与 Material Symbols 图标**：实现 `lv_indev` OS 级滑动锁（>12px 锁定防误触），修正 `KEY_MODE`/`KEY_MICMUTE` 按键映射，集成 42 个官方 Google `MaterialSymbolsRounded` 矢量图标与独立 50 FPS `sogou-bootanim` 播放器，并在 ASan+UBSan 压测下清零 UI 崩溃。
 
 ---
 
 ## [SE1A.261203.003] - 2026-12-03 (v3.0)
 
-### Added
-- **RAUC A/B Dual-Slot Partitioning**: 12-partition GPT (`uboot`, untouched `trust`, `misc`, `uboot_env`, `resource`, `boot_a/b`, `oem`, `log`, `rootfs_a/b`, `data`) with redundant CRC32 U-Boot environment and string-safe `rauc_boot` fallback script.
-- **Modular Wear OS 6 SystemUI + `dlopen` App Plugins**: shared `libsogou_m3.so` (LVGL 9.2 + official Wear OS 6 `MotionScheme.expressive()` springs) + dynamic plugins (`recorder`, `library`, `bt-mic`, `settings`), Google Mic 50 FPS boot animation, Android Fastboot-style `LOADER` screen, and 7 Material 3 Expressive offline-charging screens.
-- **8-Mic Real-Time DSP Engine (`sogou-audio-dsp`)**: GCC-PHAT DOA + delay-and-sum beamforming + RNNoise v0.2 (`+9..10 dB` real Chinese speech SI-SDR) + noise-gated AGC + auto-scene detection + atomic `.marks.json` markers.
-- **RK3308B Rev-B Audio & RK816 Battery Protection**: ported full 21-step Rockchip Rev-B DAC power-up/VCM precharge sequence (`rk3308-codec-allow-ver-b.patch`), ADC key 2-sample debounce (`adc-keys-debounce.patch`), RTL8723DS unprogrammed efuse RF fix (`rtw88-8723x-unprogrammed-efuse.patch`), native serdev Bluetooth (`realtek,rtl8723ds-bt`), and RK816 `CHRG_EN` charge cap + stepped input current (`rk816-battery-charge-protect.patch`).
+### 新增功能
+- **RAUC A/B 双槽分区架构**：12 分区 GPT + 冗余 CRC32 U-Boot 环境变量 + 零丢失回滚启动脚本。
+- **模块化 Wear OS 6 SystemUI 与 `dlopen` 应用插件**：`libsogou_m3.so`（LVGL 9.2）+ 独立动态插件、Google 风格四色麦克风开机动画、Android Fastboot 风格 `LOADER` 界面及 7 套 Material 3 离线充电画面。
+- **8 麦实时音频 DSP 引擎 (`sogou-audio-dsp`)**：GCC-PHAT 声源定位 + 延迟求和波束成形 + RNNoise v0.2（真实中文语音 SI-SDR +9~10 dB）+ 噪声门控 AGC + 自动场景识别。
 
 ---
 
 ## [SE1A.261203.002] - 2026-12-03 (v2.0)
 
-### Added
-- Full hardware bring-up on Linux 6.12.69: Windows 11 inbox USB CDC-NCM (`192.168.7.2`), `aw2015` Chip ID `0x09` support in `leds-aw2013.c`, all 3 ALSA cards (`rk3308-acodec` speaker, 6-mic PDM array, 2-mic AC107 PDM bridge on `PDM_SDI3` `ch6-ch7`), calibrated 5-button SARADC thresholds (`Vol+`, `Vol-`, `REC`, `MARK`, `STOP`), RTL8723DS SDIO Wi-Fi scanning, `gpio-vibrator`, `KD_GRAPHICS` VT lock, and `logind` power-key handling.
+### 新增功能
+- Linux 6.12.69 全硬件点亮：USB CDC-NCM 免驱调试、AW2015（ID `0x09`）RGB 驱动、全 3 张声卡（RK3308B 扬声器 + 6 麦 PDM + 顶部 2 麦 AC107 PDM 桥接）、5 颗 SARADC 实体按键校准、RTL8723DS Wi-Fi 扫描、`gpio-vibrator` 及电源键策略。
 
 ---
 
 ## [SE1A.261203.001] - 2026-12-03 (v1.0)
 
-### Added
-- Initial Debian 13 (Trixie) + Linux 6.12.69 BSP LTS + U-Boot `next-dev` bring-up on Sogou E1 (RK3308B), preserving stock eMMC IDB (`DDR V1.29 + Boot1`) and `trust` untouched.
-- Fixed stock Loader UX in U-Boot (silenced `GPIO0_C0` vibrator, lit `GPIO0_A7` record red LED in Loader mode, removed 32 MiB `LBA_READ_10` cap).
-- Brought up 320×320 ST7796S MCU-8080 display, PWM backlight, Sitronix ST1633i touchscreen, RK816 PMIC, and Windows native `rockusb.sys` safe flasher with hard LBA `34..0x1FFF` IDB write guard.
+### 新增功能
+- 完成搜狗 E1 (RK3308B) Debian 13 (Trixie) + Linux 6.12.69 BSP LTS + U-Boot `next-dev` 首次启动，全程保留原厂 eMMC IDB（`DDR V1.29 + Boot1`）与 `trust` 不动。
+- 修复原厂 Loader 持续震动痛点（静默 `GPIO0_C0` 马达、点亮 `GPIO0_A7` 录音红灯、解除 32 MiB 读取限制），实现 Windows 原生 `rockusb.sys` 安全刷机工具（硬拦截 IDB 写入）。
 
 ---
 
-## [v0.0.0] - 2026-12-03 (Stock Factory Recovery)
+## [v0.0.0] - 2026-12-03 (原厂出厂恢复包)
 
-### Added
-- Verified, privacy-sanitized stock RK3308B firmware recovery package (`sogou-e1-stock-factory-v0.0.0.tar.zst`) for 1-click restoration back to factory firmware without touching IDB.
+### 新增功能
+- 提供经隐私脱敏并全量 SHA256 校验的原厂 RK3308B 固件恢复包（`sogou-e1-stock-factory-v0.0.0.tar.zst`），支持一键安全回滚至原厂系统且不触碰 IDB。

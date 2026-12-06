@@ -1,12 +1,14 @@
 [Unit]
-StartLimitIntervalSec=120
-StartLimitBurst=5
+StartLimitIntervalSec=0
 Description=Sogou E1 BlueZ pairing agent
 Requires=bluetooth.service
 After=bluetooth.service
 PartOf=bluetooth.service
 
 [Service]
+RuntimeDirectory=sogou
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
 MemoryMax=48M
 Type=simple
 ExecStart=/usr/local/sbin/sogou-bt-agent

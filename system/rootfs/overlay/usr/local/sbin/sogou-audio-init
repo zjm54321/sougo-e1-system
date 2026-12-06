@@ -12,6 +12,8 @@ fi
 if command -v amixer >/dev/null 2>&1; then
     amixer -c 0 cset name='spk switch' on >/dev/null 2>&1 || true
     amixer -c 0 cset name='Line Out Playback Volume' 3,3 >/dev/null 2>&1 || true
+    amixer -c 0 cset name='Line Out Playback Switch' on,on >/dev/null 2>&1 || true
+    # ALSA range 0..1 maps to hardware HPMIX_GAIN 1..2: 1,1 is 2,2 (0 dB).
     amixer -c 0 cset name='DAC HPMIX Playback Volume' 1,1 >/dev/null 2>&1 || true
     amixer -c 0 cset name='Headphone Playback Switch' on,on >/dev/null 2>&1 || true
     amixer -c 0 cset name='Headphone Playback Volume' 26,26 >/dev/null 2>&1 || true
