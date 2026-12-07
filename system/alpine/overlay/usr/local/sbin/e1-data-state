@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+. /etc/e1/paths.env
+# Only bounded alias discovery belongs on the critical path.
+attempt=0
+while [ ! -b /dev/disk/by-partlabel/data ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 60 ] || exit 1
+    sleep 0.05
+done
+mkdir -p "$E1_STATE_DIR"
+mount -o noatime /dev/disk/by-partlabel/data "$E1_STATE_DIR"
+mkdir -p "$E1_STATE_DIR/recordings" "$E1_STATE_DIR/config" "$E1_STATE_DIR/rauc" \
+    "$E1_STATE_DIR/system/ssh" "$E1_STATE_DIR/system/home/$E1_USER"
+# Updating daemon configuration must not replace persistent host keys.
+cp /etc/ssh/sshd_config "$E1_STATE_DIR/system/ssh/sshd_config"
+for daemon in iwd bluetooth chrony alsa; do
+    mkdir -p "$E1_STATE_DIR/system/$daemon" "/var/lib/$daemon"
+    mount --bind "$E1_STATE_DIR/system/$daemon" "/var/lib/$daemon"
+done
+chmod 0700 "$E1_STATE_DIR/system/iwd" "$E1_STATE_DIR/system/bluetooth" "$E1_STATE_DIR/system/ssh"
+chown 101:101 "$E1_STATE_DIR/system/chrony"
+chown -R "$E1_USER:$E1_USER" "$E1_STATE_DIR/system/home/$E1_USER"
+chown "$E1_USER:$E1_USER" "$E1_STATE_DIR/recordings"
+mount --bind "$E1_STATE_DIR/system/home/$E1_USER" "/home/$E1_USER"
+mount --bind "$E1_STATE_DIR/system/ssh" /etc/ssh
+if [ ! -s "$E1_STATE_DIR/machine-id" ]; then
+    tr -d '-' < /proc/sys/kernel/random/uuid > "$E1_STATE_DIR/machine-id"
+fi
+[ -e /etc/machine-id ] || touch /etc/machine-id
+mount --bind "$E1_STATE_DIR/machine-id" /etc/machine-id
+/usr/local/sbin/e1-mtp-sync
+mount -t tmpfs tmpfs /var/log -o size=16M
+mount -t tmpfs tmpfs /var/cache -o size=16M
+mount -t tmpfs tmpfs /var/tmp -o mode=1777,size=16M

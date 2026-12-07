@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+. /etc/e1/paths.env
+# Only a painted UI, mounted persistent data and the correct rootfs count as healthy.
+while [ ! -e "$E1_RUNTIME_DIR/ui-ready" ]; do sleep 0.1; done
+while [ ! -e "$E1_RUNTIME_DIR/bootanim.done" ]; do sleep 0.1; done
+mountpoint -q "$E1_STATE_DIR"
+fstype=$(findmnt -n -o FSTYPE /)
+opts=",$(findmnt -n -o OPTIONS /),"
+case "$fstype:$opts" in ext4:*,rw,*|erofs:*,ro,*) ;; *) exit 1 ;; esac
+s6-svstat -o up "$E1_RUNTIME_DIR/service/system-ui" | grep -qx true
+/usr/local/sbin/e1-wait-dbus /usr/bin/rauc status mark-good
+slot=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in rauc.slot=A) slot=A ;; rauc.slot=B) slot=B ;; esac
+done
+case "$slot" in A|B) ;; *) exit 1 ;; esac
+[ "$(fw_printenv -n "BOOT_${slot}_LEFT")" = 3 ]

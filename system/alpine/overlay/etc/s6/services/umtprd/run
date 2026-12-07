@@ -1,0 +1,3 @@
+#!/bin/sh
+. /etc/e1/paths.env
+exec "$E1_PREFIX_DIR/bin/umtprd" "-conf:$E1_RUNTIME_DIR/umtprd.conf"

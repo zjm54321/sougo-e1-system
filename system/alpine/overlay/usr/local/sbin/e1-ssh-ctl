@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+. /etc/e1/paths.env
+state=${E1_SSH_STATE_DIR:-$E1_STATE_DIR}
+properties=${E1_BUILD_PROP:-$E1_CONFIG_DIR/build.prop}
+service=${E1_SSH_SERVICE_DIR:-$E1_RUNTIME_DIR/service/sshd}
+command=${1:-status}
+[ "$#" -le 1 ] || exit 2
+policy() {
+    if [ -f "$state/ssh_enabled" ]; then
+        value=$(cat "$state/ssh_enabled")
+        case "$value" in 0|1) printf '%s\n' "$value"; return ;; esac
+        echo "Invalid SSH policy in $state/ssh_enabled: expected 0 or 1" >&2
+        return 2
+    fi
+    if grep -qx 'ro.e1.build.type=userdebug' "$properties"; then printf '1\n'; else printf '0\n'; fi
+}
+save_policy() {
+    mkdir -p "$state"
+    umask 077
+    temporary=$(mktemp "$state/.ssh_enabled.XXXXXX")
+    printf '%s\n' "$1" > "$temporary"
+    mv -f "$temporary" "$state/ssh_enabled"
+}
+apply() {
+    if [ "$(policy)" = 1 ]; then s6-svc -u "$service"; else s6-svc -d "$service"; fi
+}
+case "$command" in
+    status) policy ;;
+    enable) save_policy 1; apply ;;
+    disable) save_policy 0; apply ;;
+    apply) apply ;;
+    *) echo "Usage: $0 status|enable|disable|apply" >&2; exit 2 ;;
+esac

@@ -1,5 +1,0 @@
-#!/bin/sh
-while [ ! -e /dev/fb0 ]; do sleep 0.02; done
-/opt/sogou/sogou-bootanim /opt/sogou/boot_anim.sba
-# Boot animation is one-shot, not restarted after the UI handshake.
-exec sleep 2147483647

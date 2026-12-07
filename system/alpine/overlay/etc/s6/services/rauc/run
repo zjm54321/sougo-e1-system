@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /usr/local/sbin/sogou-wait-dbus /usr/bin/rauc service
+exec /usr/local/sbin/e1-wait-dbus /usr/bin/rauc service

@@ -1,0 +1,4 @@
+#!/bin/sh
+. /etc/e1/paths.env
+export ADBD_PORT=0
+exec "$E1_PREFIX_DIR/bin/adbd"

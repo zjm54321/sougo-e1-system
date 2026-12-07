@@ -1,0 +1,4 @@
+#!/bin/sh
+. /etc/e1/paths.env
+"$E1_PREFIX_DIR/bin/bootanim" "$E1_PREFIX_DIR/share/e1/boot_anim.sba"
+exec sleep 2147483647

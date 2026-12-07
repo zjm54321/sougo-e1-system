@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /usr/local/sbin/sogou-power-ctl reboot
+exec /usr/local/sbin/e1-power-ctl reboot

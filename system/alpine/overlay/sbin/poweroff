@@ -1,6 +1,6 @@
 #!/bin/sh
 if [ -p /run/service/.s6-svscan/control ]; then
-    exec /usr/local/sbin/sogou-power-ctl poweroff
+    exec /usr/local/sbin/e1-power-ctl poweroff
 fi
 # Minimal Mode owns its own shutdown and must never receive the normal-OS haptic.
 exec /bin/busybox poweroff -f

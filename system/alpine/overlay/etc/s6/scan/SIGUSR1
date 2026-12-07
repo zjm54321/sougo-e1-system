@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /usr/local/sbin/sogou-power-ctl poweroff
+exec /usr/local/sbin/e1-power-ctl poweroff

@@ -1,19 +1,15 @@
 #!/bin/sh
-action=$(cat /run/sogou/shutdown 2>/dev/null || printf reboot)
-for service in /run/service/*; do
-    [ ! -p "$service/supervise/control" ] || s6-svc -d "$service" 2>/dev/null || true
-done
-/usr/local/sbin/sogou-usb-gadget stop || true
+. /etc/e1/paths.env
+action=$(cat "$E1_RUNTIME_DIR/shutdown" 2>/dev/null || printf reboot)
 sync
-for target in /etc/ssh /home/sogou /var/lib/alsa /var/lib/rauc /var/lib/chrony \
-    /var/lib/bluetooth /var/lib/iwd /var/lib/sogou; do
+for target in /etc/machine-id /etc/ssh "/home/$E1_USER" /var/lib/alsa /var/lib/chrony /var/lib/bluetooth /var/lib/iwd; do
     umount "$target" || true
 done
-umount /data || true
+umount "$E1_STATE_DIR" || true
 sync
-# The kernel GPIO0_C0 force-feedback driver owns the pin. No reboot/minimal pulse.
 case "$action" in
-    poweroff) /usr/local/sbin/sogou-final-haptic poweroff; exec /bin/busybox poweroff -f ;;
+    loader) exec "$E1_PREFIX_DIR/bin/system-server" --reboot-loader ;;
+    poweroff) exec /bin/busybox poweroff -f ;;
     halt) exec /bin/busybox halt -f ;;
     *) exec /bin/busybox reboot -f ;;
 esac

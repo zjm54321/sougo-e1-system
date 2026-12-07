@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+. /etc/e1/paths.env
+action=${1:-}
+case "$action" in reboot|poweroff|halt) ;; *) exit 2 ;; esac
+if [ "${2:-}" = loader ]; then action=loader; fi
+trap '' TERM HUP INT
+if [ "${E1_SHUTDOWN_WORKER:-0}" != 1 ]; then
+    E1_SHUTDOWN_WORKER=1 setsid "$0" "$1" "${2:-}" </dev/null >"$E1_RUNTIME_DIR/power-ctl.log" 2>&1 &
+    exit 0
+fi
+exec 9>"$E1_RUNTIME_DIR/shutdown.lock"
+flock -n 9 || exit 0
+printf '%s\n' "$action" >"$E1_RUNTIME_DIR/shutdown"
+for service in /run/service/*; do
+    [ ! -d "$service" ] || s6-svc -d "$service" || true
+done
+for service in /run/service/*; do
+    [ ! -d "$service" ] || s6-svwait -d -t 3000 "$service" 2>/dev/null || s6-svc -k "$service" || true
+done
+exec s6-svscanctl -t /run/service

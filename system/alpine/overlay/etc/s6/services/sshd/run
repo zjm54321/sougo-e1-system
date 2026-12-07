@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
-ssh-keygen -A
+. /etc/e1/paths.env
+"$E1_PREFIX_DIR/bin/system-server" sync-config
+if [ ! -s /etc/ssh/ssh_host_ed25519_key ]; then
+    ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+fi
 exec /usr/sbin/sshd -D -e

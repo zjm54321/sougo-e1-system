@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+. /etc/e1/paths.env
+# Debug's default ADB is independent of USB charge/MTP/UAC2 selection.
+if [ ! -f "$E1_STATE_DIR/usb_adb" ]; then
+    if grep -qx 'ro.e1.build.type=userdebug' "$E1_CONFIG_DIR/build.prop"; then
+        printf '1\n' > "$E1_STATE_DIR/usb_adb"
+    else
+        printf '0\n' > "$E1_STATE_DIR/usb_adb"
+    fi
+fi
+s6-svscanctl -a "$E1_RUNTIME_DIR/service"
+# sshd/down always starts disabled. Policy is applied only after it is supervised.
+while [ ! -p "$E1_RUNTIME_DIR/service/sshd/supervise/control" ]; do sleep 0.02; done
+/usr/local/sbin/e1-ssh-ctl apply
+# Online resize is safe after mounting; keep it off the UI critical path.
+if [ ! -e "$E1_STATE_DIR/data-grown" ]; then
+    if resize2fs /dev/disk/by-partlabel/data; then touch "$E1_STATE_DIR/data-grown"; fi
+fi

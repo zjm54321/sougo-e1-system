@@ -1,0 +1,3 @@
+#!/bin/sh
+. /etc/e1/paths.env
+exec "$E1_PREFIX_DIR/bin/system-server" sync-config

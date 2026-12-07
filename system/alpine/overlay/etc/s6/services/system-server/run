@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+. /etc/e1/paths.env
+"$E1_PREFIX_DIR/bin/system-server" --oneshot-usb
+exec "$E1_PREFIX_DIR/bin/system-server"

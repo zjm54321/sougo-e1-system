@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /sbin/getty -L 115200 ttyFIQ0 vt100

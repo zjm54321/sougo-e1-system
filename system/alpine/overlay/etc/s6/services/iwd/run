@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
-/usr/local/sbin/sogou-iwd-migrate
+. /etc/e1/paths.env
+/usr/local/sbin/e1-iwd-migrate
 modprobe rtw88_8723ds
-if [ -f /var/lib/sogou/wifi_enabled ] && [ "$(cat /var/lib/sogou/wifi_enabled)" = 0 ]; then
+if [ -f "$E1_STATE_DIR/wifi_enabled" ] && [ "$(cat "$E1_STATE_DIR/wifi_enabled")" = 0 ]; then
     rfkill block wifi
 else
     rfkill unblock wifi
 fi
-exec /usr/local/sbin/sogou-wait-dbus /usr/libexec/iwd
+exec /usr/local/sbin/e1-wait-dbus /usr/libexec/iwd

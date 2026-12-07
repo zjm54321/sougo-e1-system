@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /usr/local/sbin/sogou-wait-dbus /usr/local/sbin/sogou-bt-presenter
