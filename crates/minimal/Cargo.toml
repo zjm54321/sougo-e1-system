@@ -1,0 +1,18 @@
+[package]
+name = "minimal"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+[dependencies]
+e1-core = { path = "../e1-core" }
+rec-core = { path = "../rec-core", default-features = false, features = ["native-flac"] }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libc = "0.2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ttf-parser = "0.25"
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "cache_directory_env": "E1_MODEL_DIR",
+  "models": [
+    {
+      "backend": "gtcrn",
+      "filename": "gtcrn_simple.onnx",
+      "url": "https://raw.githubusercontent.com/Xiaobin-Rong/gtcrn/502ebfab64da7c4a9af78dcb9c6ceef1ebb01c73/stream/onnx_models/gtcrn_simple.onnx",
+      "sha256": "b4718df6228e7bdf1a8a435cf98f838636eb2fd331acabf86ba87c5192ebcb87",
+      "size_bytes": 535190,
+      "license": "MIT",
+      "license_url": "https://github.com/Xiaobin-Rong/gtcrn/blob/502ebfab64da7c4a9af78dcb9c6ceef1ebb01c73/LICENSE",
+      "sample_rate_hz": 16000,
+      "fft_samples": 512,
+      "hop_samples": 256,
+      "parameters": 48200,
+      "mmac_per_second": 33,
+      "notes": "Official simplified streaming ONNX export of the DNS3 checkpoint; mix + three recurrent caches. Parameter/MAC figures are upstream architecture claims, not measured here."
+    },
+    {
+      "backend": "deep_filter_net3_ll",
+      "filename": "DeepFilterNet3_ll_onnx.tar.gz",
+      "url": "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/7b14b895fe7fc42cab72b4a4c1e49c982bd6404b/models/DeepFilterNet3_ll_onnx.tar.gz",
+      "sha256": "5998e58e8ba0e09bb76986ef97b84afa065a571ef282d4a1222f341e3251cf3a",
+      "size_bytes": 36359660,
+      "license": "MIT OR Apache-2.0 (upstream project)",
+      "license_url": "https://github.com/Rikorose/DeepFilterNet/tree/7b14b895fe7fc42cab72b4a4c1e49c982bd6404b",
+      "sample_rate_hz": 48000,
+      "fft_samples": 960,
+      "hop_samples": 480,
+      "lookahead_frames": 0,
+      "notes": "Official repository models archive (the release asset name is not currently available). Archive contains tmp/export/enc.onnx, erb_dec.onnx, df_dec.onnx and config.ini. Official libDF runtime loads the archive directly."
+    },
+    {
+      "backend": "fast_enhancer_t48k",
+      "filename": "fastenhancer_t_spec.onnx",
+      "url": "https://github.com/aask1357/fastenhancer/releases/download/onnx-48khz-v1/fastenhancer_t_spec.onnx",
+      "sha256": "ebc673b4346ecbb89d2dce13718dbac46db81c57b056e3cb0c79eb767405956a",
+      "size_bytes": 144919,
+      "sample_rate_hz": 48000,
+      "fft_samples": 1024,
+      "hop_samples": 512,
+      "notes": "Official streaming spectral export. Periodic Hann; zero-initialized analysis history, fixed window-square COLA synthesis. Architecture source: aask1357/fastenhancer@85d98a689a85b956dec384f258b075859ca50263."
+    },
+    {
+      "backend": "fast_enhancer_b48k",
+      "filename": "fastenhancer_b_spec.onnx",
+      "url": "https://github.com/aask1357/fastenhancer/releases/download/onnx-48khz-v1/fastenhancer_b_spec.onnx",
+      "sha256": "8df7941f5c9c81fdb79ccfeeb427ef7277d68821c1077eb940cc9893c0bbcac7",
+      "size_bytes": 444150,
+      "sample_rate_hz": 48000,
+      "fft_samples": 1024,
+      "hop_samples": 512,
+      "notes": "Official streaming spectral export; same periodic-Hann framing as T-48k."
+    },
+    {
+      "backend": "fast_enhancer_b16k",
+      "filename": "fastenhancer_b_dns16k.spec.onnx",
+      "url": "https://github.com/aask1357/fastenhancer/releases/download/onnx-dns-v1.0.0/fastenhancer_b.spec.onnx",
+      "sha256": "6d3f1e2779a09da4b313fef56a9648c55600320a223e997dc3cfb9909ba8683e",
+      "size_bytes": 408870,
+      "sample_rate_hz": 16000,
+      "fft_samples": 512,
+      "hop_samples": 256,
+      "notes": "Official DNS streaming spectral export; periodic-Hann framing, no resampling or band splitting."
+    },
+    {
+      "backend": "ul_unas16k",
+      "filename": "ulunas_stream_simple.onnx",
+      "url": "https://raw.githubusercontent.com/Xiaobin-Rong/ul-unas/00f7c700da43d38347f30a6ccebd86fcbc798e07/ulunas_onnx/onnx_models/ulunas_stream_simple.onnx",
+      "sha256": "f2e804d54d6a88f4f82f44d86c9f1cf646db2509bfca935cfbfc5fcd8cbfac3b",
+      "size_bytes": 788967,
+      "sample_rate_hz": 16000,
+      "fft_samples": 512,
+      "hop_samples": 256,
+      "notes": "Official simplified DNS3 streaming checkpoint used by upstream runtime. Periodic Hann, centered initial reflection and window-square-normalized overlap-add. First output hop is latency silence; cache sizes 5358/402/1056."
+    }
+  ]
+}

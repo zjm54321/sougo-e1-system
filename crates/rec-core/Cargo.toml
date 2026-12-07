@@ -1,0 +1,61 @@
+[package]
+name = "rec-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Shared lossless recording sessions and calibrated E1 array frontend"
+build = "build.rs"
+
+[features]
+default = ["all-native-denoisers"]
+flac = []
+native-flac = ["flac", "dep:md-5"]
+gtcrn-native = []
+dfn3-native = ["dep:flate2", "dep:tar"]
+fastenhancer-native = []
+ulunas-native = []
+all-native-denoisers = ["gtcrn-native", "dfn3-native", "fastenhancer-native", "ulunas-native", "native-flac"]
+native-denoisers = ["all-native-denoisers"]
+onnx = ["dep:tract-onnx", "dep:deep_filter", "dep:ndarray", "dep:tract-core", "dep:tract-data", "dep:tract-hir", "dep:tract-linalg", "dep:tract-nnef", "dep:tract-onnx-opl", "dep:tract-pulse", "dep:tract-pulse-opl"]
+
+[dependencies]
+e1-core = { path = "../e1-core" }
+libc = "0.2"
+md-5 = { version = "0.10", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+# The official DF runtime requires this coherent tract family: later 0.21
+# releases change ndarray and Graph::symbol_table despite semver compatibility.
+tract-onnx = { version = "=0.21.4", optional = true }
+tract-core = { version = "=0.21.4", optional = true }
+tract-data = { version = "=0.21.4", optional = true }
+tract-hir = { version = "=0.21.4", optional = true }
+tract-linalg = { version = "=0.21.4", optional = true }
+tract-nnef = { version = "=0.21.4", optional = true }
+tract-onnx-opl = { version = "=0.21.4", optional = true }
+tract-pulse = { version = "=0.21.4", optional = true }
+tract-pulse-opl = { version = "=0.21.4", optional = true }
+# Use the official streaming DFN3 implementation (STFT, ERB normalization,
+# tract-pulse recurrent state and deep filtering), never embed model weights.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract"], optional = true }
+ndarray = { version = "0.15", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[example]]
+name = "bench_denoiser"
+
+[[example]]
+name = "bench_flac"
+required-features = ["flac"]
+
+[[test]]
+name = "recording"
+required-features = ["flac"]
