@@ -1,8 +1,28 @@
 # 更新日志 (Changelog)
 
-本文档记录 **搜狗 E1 (RK3308B)** **SogouOS** 系统的全部重要版本变更。
+本文档记录 **搜狗 E1 (RK3308B)** 开源嵌入式 Linux 系统（`zjm54321/sougo-e1-system`）的全部重要版本变更。
 
 构建版本号采用类 Android 格式：`SE1A.YYMMDD.NNN`（`SE1A` = 搜狗 E1 A 系列，`YYMMDD` = 构建日期，`NNN` = 当日递增序号）。
+
+---
+
+## [SE1A.261207.001] - 2026-12-07
+
+### 系统架构与目录规范
+- **Alpine 底座与双常驻进程**：系统底座升级为 **Alpine Linux `edge`（`musl` + `s6`）**，集成 `iwd`、`BlueZ` / `bluez-alsa`、`rauc`、`chrony`、FunctionFS `adbd` 与 `umtprd`。用户态整合为前台 **`system-ui`**（Slint `1.19.1` + `@wear-m3`，直驱 `/dev/fb0` + `evdev`）与后台 **`system-server`**（通过 `/run/system-server.sock` 统一托管录音/UAC2、无线/蓝牙配对/BLE 遥控、USB ConfigFS、电源/灯效/震动/`dw_wdt` 喂狗及 GitHub OTA）。
+- **标准 FHS 路径与板级清单**：全部路径、分区与硬件拓扑统一定义于 [`board/rk3308-e1.toml`](board/rk3308-e1.toml)（可执行文件 `/usr/bin`、持久数据 `/data`、运行态 `/run`、配置 `/etc`），由 `e1-core` 在运行时动态发现显示、声卡、无线接口、分区与设备 MAC。
+- **开箱密钥 SSH**：SSH 限定 `sogou` 用户（`wheel` 组免密 `doas`/`sudo`）并仅允许公钥认证（`PermitRootLogin no`、`PasswordAuthentication no`），首次启动自动生成 `ed25519` 密钥对并导出至 MTP `Config/ssh/`（删除后自动重建）。
+- **启动阶段组件**：新增 Rust 编写的 **`bootanim`**（25fps `SBA1` 开机动画）与 **`minimal`**（PID 1 单核 Ark Pixel 中文极简录音模式，直采 8 轨 FLAC/WAV）。
+
+### 音频与降噪（`rec-core`）
+- **Hi-Res 96 kHz / 24-bit 分段无损录音**：支持 96 / 48 / 16 kHz 分段无损 FLAC 与原子提交 `session.json`（含 SHA-256 与断电恢复）。
+- **ODAS 6+2 与 5 套本地神经降噪引擎**：支持 ODAS 6+2 空间分离（内置 6-PDM GCC-PHAT）及 5 套本地降噪模型（外部 SHA-256 校验权重）：`GTCRN 16k`（RK3308B 实测 `0.304× RTF`）、`UL-UNAS 16k`、`FastEnhancer-T 48k`、`FastEnhancer-B 16k/48k` 与离线 `DFN3-LL`。
+
+### 引导、分区与看门狗回滚
+- **主线 U-Boot `v2026.10`（Scheme 2）**：保留原厂 `DDR V1.29` 与 `trust`；不可变 SPL 校验 `uboot_a/b` 内 SHA-256 FIT（双槽损坏回退 Maskrom），支持 ST7796S VOP-MCU 显示、Loader（`Vol-`，`2207:330d`）与裸机离线充电（PWM 渐亮渐灭、AW2015 电量渐变与电流分档呼吸灯）。
+- **8 分区 RAUC GPT**：移除独立 Recovery 分区，收敛为 `uboot_env`、`uboot_a/b`、`boot_a/b`、`rootfs_a/b`、`data` 共 8 个分区；RAUC 原子更新非活动槽位的 `uboot` / `boot` / `rootfs`。
+- **硬件看门狗（`dw_wdt`）自动回滚**：U-Boot 在 `booti` 前武装 `dw_wdt`（60 秒），Linux 与 `system-server` 接管喂狗并在关机/休眠前写入 `'V'` 魔术关闭，内核启动异常时 60 秒硬件复位并在 3 次失败后自动回滚。
+- **内核与构建收敛**：Linux 6.12 改动整合为 7 个子系统补丁（`bsp/kernel/patches/01-..07-*.patch`）；构建链统一为 Rust + LLVM + `just`（以 `flake.lock` 与 `Cargo.lock` 锁定全部依赖），兼容 Nix 与非 Nix 宿主机及 GitHub Actions 自动发布。
 
 ---
 

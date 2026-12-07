@@ -1,169 +1,147 @@
-# Sogou E1 (RK3308B) 硬件支持与引脚映射
+# 搜狗 E1（RK3308B）硬件支持与引脚映射
 
-本文档基于仓库内实际生效的设备树 [`bsp/kernel/dts/rk3308-sogou-e1.dts`](../bsp/kernel/dts/rk3308-sogou-e1.dts)、内核配置 [`bsp/kernel/config/sogou-e1.fragment`](../bsp/kernel/config/sogou-e1.fragment)、内核补丁 [`bsp/kernel/drivers/`](../bsp/kernel/drivers/)、DSP 引擎 [`packages/dsp/sogou_audio_dsp.c`](../packages/dsp/sogou_audio_dsp.c) 以及 U-Boot 补丁 [`bsp/uboot/patches/`](../bsp/uboot/patches/) 整理，所有寄存器地址、GPIO 编号与驱动状态均可直接溯源。
+本文档基于板级清单 [`board/rk3308-e1.toml`](../board/rk3308-e1.toml)、设备树 [`bsp/kernel/dts/rk3308-e1.dts`](../bsp/kernel/dts/rk3308-e1.dts)、内核配置 [`bsp/kernel/config/e1.fragment`](../bsp/kernel/config/e1.fragment)、7 组内核补丁 [`bsp/kernel/patches/`](../bsp/kernel/patches/)、音频核心 [`crates/rec-core/`](../crates/rec-core/) 及主线 U-Boot 补丁 [`bsp/uboot-mainline/patches/`](../bsp/uboot-mainline/patches/) 整理。
 
 ---
 
-## 1. 硬件总览表
+## 1. 硬件总览
 
-| 子系统 | 芯片 / 型号 | 总线 / 接口 | 驱动 / 内核配置 | 状态 |
+| 子系统 | 芯片 / 型号 | 总线 / 接口 | 驱动 / 配置 | 状态 |
 | --- | --- | --- | --- | --- |
 | **SoC** | Rockchip RK3308B（4× Cortex-A35） | — | `rockchip,rk3308`（OPP 最高 1.296 GHz） | 已支持 |
 | **内存 (RAM)** | 512 MiB DDR | — | 可用 `0x00200000` + `0x1fe00000`；CMA 8 MiB；ramoops 960 KiB | 已支持 |
 | **存储 (eMMC)** | 32 GB 级 eMMC（`60,620,800` 扇区） | `&emmc` 8-bit HS200 1.8V | `dwmmc_rockchip` | 已支持 |
-| **显示屏 (LCD)** | 320×320 ST7796S（MCU-8080 8-bit） | `&vop` + `&rgb` + `&pwm1` | `rockchip_drm` / `rockchip_rgb`（无 `fbcon`） | 已支持 |
-| **触摸屏** | Sitronix ST1633i | `i2c2` @ `0x55`（100 kHz） | `st1232`（`CONFIG_TOUCHSCREEN_ST1232=y`） | 已支持 |
-| **麦克风阵列** | 6× 主板 PDM + 2× 顶部麦（经 AC107 桥接） | `&pdm_8ch` + `i2c1` @ `0x36` | `rockchip-pdm` (`hw:1,0`) + `snd-soc-ac107` / 用户态 I2C 初始化 | 已支持（见 §4） |
-| **音频 Codec & 功放** | RK3308B Rev-B 内置 Codec + 外置 PA | `&i2s_8ch_2` + `&acodec` | `rk3308_codec` + `rockchip_multicodecs` (`hw:0,0`) | 已支持 |
-| **Wi-Fi** | Realtek RTL8723DS | `&sdio` 4-bit 50 MHz | `rtw88_8723ds`（`CONFIG_RTW88_8723DS=m`） | 已支持 |
-| **蓝牙 (BT)** | Realtek RTL8723DS（与 Wi-Fi 共存） | `&uart4`（RTS/CTS, serdev） | `hci_uart` / `realtek,rtl8723ds-bt` + 51B UART 配置 | 已支持 |
+| **硬件看门狗** | RK3308 DesignWare WDT | `&wdt`（`dw_wdt`） | U-Boot `booti` 前武装 60s；Linux + `system-server` 喂狗与 `'V'` 关门 | 已支持 |
+| **显示屏 (LCD)** | 320×320 ST7796S（MCU-8080 8-bit） | `&vop` + `&rgb` + `&pwm1` | `rockchip_drm` / `rockchip_rgb`（DRM Logo 直通 `/dev/fb0`） | 已支持 |
+| **触摸屏** | Sitronix ST1633i | `i2c2` @ `0x55`（100 kHz） | `st1232`（`vcc_touch` 电源管理） | 已支持 |
+| **麦克风阵列** | 6× 主板 PDM + 2× 顶部麦（经 AC107 桥接） | `&pdm_8ch` + `i2c1` @ `0x36` | `rockchip-pdm` + 用户态 I2C1 初始化（候选 `snd-soc-ac107`） | 已支持（见 §5） |
+| **音频 Codec & 功放** | RK3308B Rev-B 内置 Codec + 外置 PA | `&i2s_8ch_2` + `&acodec` | `rk3308_codec` + `rockchip_multicodecs` | 已支持 |
+| **Wi-Fi** | Realtek RTL8723DS | `&sdio` 4-bit 50 MHz | `rtw88_8723ds`（`m`） | 已支持 |
+| **蓝牙 (BT)** | Realtek RTL8723DS（与 Wi-Fi 共存） | `&uart4`（RTS/CTS, serdev） | `hci_uart` / `realtek,rtl8723ds-bt` + 51B 配置 | 已支持 |
 | **PMIC & 电量计** | Rockchip RK816 | `i2c1` @ `0x1a`（400 kHz） | `rk808` MFD + `rk816_battery` + `rk805_pwrkey` + RTC | 已支持 |
-| **RGB 状态灯** | Awinic AW2015 / AW2013 兼容变体 | `i2c2` @ `0x45` | `leds-aw2013`（放行 Chip ID `0x09`） | 已支持 |
+| **RGB 状态灯** | Awinic AW2015 / AW2013 兼容变体 | `i2c2` @ `0x45` | `leds-aw2013`（支持 Chip ID `0x09`） | 已支持 |
 | **录音键红灯** | 单色 LED（PWM 模拟） | `GPIO0_A7` | `pwm-gpio` + `pwm-leds`（`key_led`） | 已支持 |
-| **震动马达** | ERM 线性/偏心震动马达 | `GPIO0_C0` | `gpio-vibrator`（evdev `FF_RUMBLE`） | 已支持 |
-| **物理按键** | 5× 阶梯电阻按键 + 1× 电源键 | `saradc` ch1 + RK816 | `adc-keys`（含防抖补丁）+ `rk805_pwrkey` | 已支持 |
-| **USB 接口** | USB 2.0 OTG（仅外设模式） | `&usb20_otg` (`dwc2`) | ConfigFS Gadget（MTP / UAC2 / ADB / NCM） | 已支持 |
-| **环境光传感器 (ALS)** | **无硬件搭载** | — | — | **不存在** |
+| **震动马达** | ERM 偏心震动马达 | `GPIO0_C0` | `gpio-vibrator` | 已支持 |
+| **物理按键** | 5× 阶梯电阻按键 + 1× 电源键 | `saradc` ch1 + RK816 | `adc-keys`（双采样防抖）+ `rk805_pwrkey` | 已支持 |
+| **USB 接口** | USB 2.0 OTG（外设模式） | `&usb20_otg` (`dwc2`) | ConfigFS Gadget（Charge / MTP / UAC2 + ADB） | 已支持 |
 
 ---
 
-## 2. SoC、内存与存储
+## 2. Linux 6.12 内核 7 组子系统补丁
 
-- **处理器**：Rockchip RK3308B（AArch64 四核 Cortex-A35）。设备树开启了 `opp-1200000000`（1.20 GHz）和 `opp-1296000000`（1.296 GHz）高频档位，由 RK816 `DCDC_REG1`（`vdd_core`，0.7125 V–1.45 V）供电；`&dmc` 保持禁用。
-- **内存布局**：
-  - 物理内存 512 MiB，内核可用区为 `0x00200000` 起始、长度 `0x1fe00000`（510 MiB，低端 2 MiB 留给固件/ATF）。
-  - 保留内存：SoC 默认 `ramoops` 保留区位于 `0x110000`（960 KiB）；CMA 共享 DMA 池配置为 `8 MiB`（`CONFIG_CMA_SIZE_MBYTES=8`）。
-  - 运行时启用 `zramswap`（`zstd` 压缩，占用物理内存 50%，见 [`system/rootfs/overlay/etc/default/zramswap`](../system/rootfs/overlay/etc/default/zramswap)）。
-- **eMMC 存储**：
-  - 挂载于 `&emmc`，8-bit 总线、`mmc-hs200-1_8v`、`non-removable`，I/O 电源由 `vcc_1v8` 提供。
-  - 固定物理扇区数：`60,620,800`（512 B/扇区，约 28.9 GiB），用于 GPT 几何与刷机安全校验。
-- **温控与看门狗**：
-  - `&tsadc` 启用硬件过温关机（`hw-tshut-mode=0`, `hw-tshut-polarity=1`）。
-  - `&wdt` 在设备树中明确禁用，且 systemd 配置 `RuntimeWatchdogSec=off` / `RebootWatchdogSec=off`（[`90-watchdog.conf`](../system/rootfs/overlay/etc/systemd/system.conf.d/90-watchdog.conf)），确保电池供电设备在关机后不会被看门狗异常拉起。
-- **调试串口**：`fiq_debugger` 启用（`earlycon=uart8250,mmio32,0xff0c0000 console=ttyFIQ0`）。
+内核板级适配按子系统整理为 [`bsp/kernel/patches/`](../bsp/kernel/patches/) 下的 7 个补丁：
 
----
-
-## 3. 显示屏（ST7796S MCU-8080）与触摸屏（ST1633i）
-
-### 3.1 320×320 ST7796S MCU-8080 LCD
-- **接口与引脚复用**：通过 `&vop` + `&rgb` 的 8-bit MCU-8080 并行接口驱动，`bus-format = <0x101c>`（8 bpc），物理可视尺寸 `32 × 34 mm`。
-- **关键引脚优化**：`e1_lcdc_8bit` 仅申请 `GPIO1_A0..A7` 与 `GPIO1_B0..B3`（8 位数据 + 控制线），将未使用的 LCD `d8..d17` 引脚让出给 `i2s_8ch_1` mode1。
-- **时序与复位**：
-  - 像素时钟 `7,079,400 Hz`，分辨率 `320×320`，`hback-porch=10 / hfront-porch=5 / hsync-len=10`，`vback-porch=10 / vfront-porch=5 / vsync-len=7`。
-  - VOP MCU 时序：`mcu-pix-total=9`、`mcu-cs-pst=1`、`mcu-cs-pend=8`、`mcu-rw-pst=2`、`mcu-rw-pend=5`、`mcu-hold-mode=1`。
-  - 复位引脚：`GPIO0_C4`（低有效）；面板无独立 `enable-gpio`，因此通过 [`bsp/kernel/drivers/rockchip-rgb-optional-enable.patch`](../bsp/kernel/drivers/rockchip-rgb-optional-enable.patch) 将 `rockchip_rgb.c` 的 `enable` GPIO 改为可选。
-- **背光控制**：`pwm-backlight` 挂接 `&pwm1`（周期 `25,000 ns` = 40 kHz），17 级亮度表 `0..255`，默认最高档（索引 16）。
-- **零黑屏交接**：内核关闭 `CONFIG_FRAMEBUFFER_CONSOLE`，配合 [`bsp/kernel/drivers/rockchip-drm-fbdev-preserve-logo.patch`](../bsp/kernel/drivers/rockchip-drm-fbdev-preserve-logo.patch) 在提交 `/dev/fb0` 前将 U-Boot 渲染的 DRM Logo 平面直接拷贝到 fbdev 缓冲区，消除启动黑屏闪烁。
-
-### 3.2 ST1633i 电容触摸屏
-- 挂接 `i2c2`（100 kHz）地址 `0x55`，兼容串 `sitronix,st1633i`，由内核 `st1232` 驱动接管，分辨率 `320×320`，支持 `wakeup-source`。
-- **供电与控制引脚**：
-  - 电源使能：`GPIO0_B5`（`ctp-pwr-en` GPIO hog，常高）。
-  - 中断引脚：`GPIO2_A4`（`IRQ_TYPE_EDGE_FALLING`，上拉）。
-  - 复位引脚：`GPIO2_A5`（低有效）。由于 Linux 6.12 `st1232.c` 实际读取无名 `gpios` 属性而非 `reset-gpios`，设备树同时提供了 `gpios` 与 `reset-gpios`。
+| 补丁文件 | 核心改动 |
+| --- | --- |
+| [`01-input-adc-keys-debounce.patch`](../bsp/kernel/patches/01-input-adc-keys-debounce.patch) | `adc-keys.c`：连续两次相同采样确认，确保按键键码稳定 |
+| [`02-led-aw2015-id.patch`](../bsp/kernel/patches/02-led-aw2015-id.patch) | `leds-aw2013.c`：放行 E1 实装 AW2015/AW2013 变体芯片 ID `0x09` |
+| [`03-audio-rk3308b-speaker.patch`](../bsp/kernel/patches/03-audio-rk3308b-speaker.patch) | `rk3308_codec.c` & `rockchip_multicodecs.c`：支持 Rev-B（`0x3308`）、DAPM 编排与关机功放静音 |
+| [`04-power-rk816-pmic-and-battery.patch`](../bsp/kernel/patches/04-power-rk816-pmic-and-battery.patch) | `rk808.c` & `rk816_battery.c`：真关机（写 `DATA18=0x5a`）、充电上限、阶梯限流与过放安全关机 |
+| [`05-power-suspend-touch-sdio.patch`](../bsp/kernel/patches/05-power-suspend-touch-sdio.patch) | `st1232.c` & `sdio.c`：触摸屏 `vcc_touch` 休眠断电与复位校准、SDIO 休眠卸载与唤醒重枚举 |
+| [`06-display-mcu-panel-and-logo.patch`](../bsp/kernel/patches/06-display-mcu-panel-and-logo.patch) | `rockchip_rgb.c` & `rockchip_drm_fbdev.c`：支持可选 `enable-gpio` 面板、保留启动 DRM Logo 至 `/dev/fb0` |
+| [`07-wireless-rtl8723ds-efuse-and-uart4.patch`](../bsp/kernel/patches/07-wireless-rtl8723ds-efuse-and-uart4.patch) | `clk-rk3308.c` & `rtw8723x.c`：导出 `SCLK_UART4_SRC`/`SCLK_UART4_MUX` 锁定 24 MHz；补齐未编程 eFuse 与 BT 共存参数 |
 
 ---
 
-## 4. 音频子系统：8 麦克风阵列与内置 Codec
+## 3. SoC、内存、存储与看门狗（`dw_wdt`）
 
-### 4.1 6×PDM + 2×AC107 PDM 桥接 8 麦阵列
-- **物理拓扑与 ALSA 声道顺序**（参见 [`packages/dsp/sogou_audio_dsp.c`](../packages/dsp/sogou_audio_dsp.c) 与 [`system/rootfs/overlay/etc/sogou/mic_geometry.json.example`](../system/rootfs/overlay/etc/sogou/mic_geometry.json.example)）：
-  - **通道 0–5（主板 6 颗 PDM 硅麦）**：直连 `&pdm_8ch`（`pdm_m2_clk` + `sdi0..sdi3`），以三对左右对称布局（上/中/下，±17 mm × {+28, 0, −28} mm）排列。
-  - **通道 6–7（机身顶部 2 颗主麦）**：经由 `i2c1` 地址 `0x36` 的 **Allwinner AC107** 立体声 ADC 芯片，以 PDM 桥接模式汇入 `&pdm_8ch` 的第 4 条数据线，统一在 ALSA 声卡 **`rockchip,pdm-mic-array`（`hw:1,0`）** 上作为 8 声道 `S32_LE`（或 `S24_3LE`）同步采集。
-  - 麦克风偏置电源由 GPIO hog `GPIO2_B0`（`mic-bias`，常高）控制；I2C 上电使能由 `GPIO0_B0`（`i2c-pdn`，常高）控制。
-- **AC107 两种访问路径说明**：
-  1. **实际生产采集路径（已验证）**：`packages/dsp/sogou_audio_dsp.c` 与 `packages/minimal/sogou_minimal.c` 直接通过 `/dev/i2c-1` (`I2C_SLAVE_FORCE`, `0x36`) 写入 9 组寄存器配置（`0x13 = 0xa0` 对应 48 kHz 或 `0x50` 对应 96 kHz，以及 `0x60/0x20/0x30/0x36/0x59/0x61/0xa4/0xa9`），使 AC107 输出同步 PDM 流并由 `hw:1,0` 一次性采集全部 8 通道。
-  2. **内核驱动与 I2S1 候选节点**：仓库移植了 Linux 6.12 `snd-soc-ac107` 模块（[`bsp/kernel/drivers/ac107/`](../bsp/kernel/drivers/ac107/)）并在设备树中定义了 `ac107-sound`（挂接 `&i2s_8ch_1` mode1：`GPIO1_B4/B5/B7/C5`）。如 [`bsp/kernel/dts/README.md`](../bsp/kernel/dts/README.md) 明确记录，该 I2S1 串行引脚映射尚未经过硬件飞线/连通性验证，生产录音链路以 `hw:1,0` 的 8 通道 PDM 桥接为准。
-
-### 4.2 RK3308B Rev-B 内置 Codec 与外置扬声器功放
-- **接口与声卡**：`&acodec` 挂接 `&i2s_8ch_2`，经 `rockchip,multicodecs-card` 注册为 **`rockchip,rk3308-acodec`（`hw:0,0`）**，支持扬声器与耳机路由（`rockchip,hp-jack-reversed`）。
-- **功放控制引脚**：
-  - 扬声器 PA 使能：`GPIO0_A5`（高有效，`spk-con-gpios`）。
-  - 耳机通道控制：`GPIO0_A1`（高有效，`hp-con-gpios`）。
-  - 上下电防爆音时序：`pre-power-on-delay-ms = 80`，`post-power-down-delay-ms = 50`。
-- **关键内核补丁**：
-  - [`bsp/kernel/drivers/rk3308-codec-allow-ver-b.patch`](../bsp/kernel/drivers/rk3308-codec-allow-ver-b.patch)：解除上游驱动对芯片 ID `0x3308`（Rev-B）的拒绝；实现 Rev-B VCM 电容冷启动单次预充并保持、HPMIX 50 µs 复位脉冲、`DAC_ANALOG` 统一 DAPM 上下电时序、HPOUT 增益斜坡渐变与数字 CIC 增益淡入淡出，消除播放启停爆音。
-  - [`bsp/kernel/drivers/rockchip-multicodecs-shutdown-mute.patch`](../bsp/kernel/drivers/rockchip-multicodecs-shutdown-mute.patch)：在系统关机时先拉低 `spk_ctl_gpio` 和 `hp_ctl_gpio` 并延时 40 ms，避免 PMIC 断电瞬间功放产生破音。
+- **处理器**：RK3308B 四核 Cortex-A35，启用 `1.20 GHz` 与 `1.296 GHz` 高频档位（`vdd_core` 0.7125–1.45 V），默认 `schedutil` + `ARM_PSCI_CPUIDLE`（`TEO`）。
+- **内存**：物理 512 MiB，内核可用 `0x00200000` + `0x1fe00000`（510 MiB）；`ramoops` 960 KiB（`0x110000`），CMA 8 MiB；运行时启用 `zram` 压缩交换。
+- **eMMC**：`&emmc` 8-bit HS200 1.8V，固定 `60,620,800` 扇区（约 28.9 GiB）。
+- **温控与看门狗**：`&tsadc` 启用硬件过温关机；**`&wdt`（`dw_wdt`）**在 U-Boot `booti` 前武装 60 秒超时，由 Linux 与 `system-server` 接管心跳喂狗并在主动关机/休眠前写入 `'V'` 魔术关闭，兼顾内核挂死自动回滚与电池设备关机静默。
+- **调试串口**：`fiq_debugger`（`ttyFIQ0`，`0xff0c0000`）用于内核早期诊断输出。
 
 ---
 
-## 5. 无线连接：RTL8723DS Wi-Fi / 蓝牙共存
+## 4. 显示屏（ST7796S）与触摸屏（ST1633i）
 
-### 5.1 Wi-Fi（SDIO + `rtw88_8723ds`）
-- 挂接 `&sdio`（4-bit 总线、最高 50 MHz、`cap-sdio-irq`、`keep-power-in-suspend`）。
-- **控制引脚**：
-  - 复位 / 上电：`GPIO0_A2`（低有效，`sdio-pwrseq`，上电后延时 200 ms）。
-  - 唤醒主机中断：`GPIO0_A0`（高有效，`WIFI,host_wake_irq`）。
-- **空白 eFuse 修复与 BT 共存**（[`bsp/kernel/drivers/rtw88-8723x-unprogrammed-efuse.patch`](../bsp/kernel/drivers/rtw88-8723x-unprogrammed-efuse.patch)）：
-  - E1 机身 RTL8723DS 的部分 eFuse 字节为未编程状态（`0xff`）。补丁将未编程的 `rf_board_option` 与 `crystal_cap` 回退为 `0x20`，将 `bt_setting` 回退为 `0x01`（启用单天线 Wi-Fi/BT 共存配置），并在读取到无效 MAC 时赋予固定本地管理 MAC `02:53:04:06:33:08`。
-  - 固件取自 `linux-firmware` 的 `rtw88/rtw8723d_fw.bin`。
-
-### 5.2 蓝牙（UART4 Serdev + 51 字节板级 UART 配置）
-- **驱动模型**：设备树禁用旧式 `wireless-bluetooth` (`rfkill-bt`) 节点，改为在 `&uart4`（启用硬件流控 `uart-has-rtscts`）下挂接内核原生 serdev 子节点 **`realtek,rtl8723ds-bt`**（`CONFIG_BT_HCIUART_SERDEV=y`、`CONFIG_BT_HCIUART_RTL=y`）。
-- **控制引脚**：
-  - 蓝牙使能：`GPIO4_B3`（高有效）。
-  - 唤醒主机：`GPIO4_B4`（高有效）。
-- **51 字节板级 UART 配置**：通用 `linux-firmware` 自带的 10 字节 `rtl8723d_config.bin` 与 E1 UART 流控/波特率不匹配。仓库在 [`system/rootfs/overlay/usr/lib/firmware/rtlbt/rtl8723d_config`](../system/rootfs/overlay/usr/lib/firmware/rtlbt/rtl8723d_config) 固定存放经验证的 **51 字节**板级配置，并在构建 rootfs 时校验字节长度后软链为 `rtl_bt/rtl8723ds_config.bin`。
-- **蓝牙音频与外设能力**：`bluealsa` 注册 `a2dp-source` / `a2dp-sink` / `hfp-hf` / `hfp-ag` / `hsp-hs`（支持 mSBC 16 kHz 麦克风），`sogou-bt-presenter` 提供纯 BLE HOGP 键盘与媒体控制服务（蓝牙设备类 `Class = 0x20041C`）。
+- **ST7796S MCU-8080 LCD（320×320）**：挂接 `&vop` + `&rgb` 8-bit 并口（`bus-format = <0x101c>`，标准真色 `MADCTL = 0x48`，可视尺寸 `32 × 34 mm`）；`e1_lcdc_8bit` 仅占 `GPIO1_A0..A7` 与 `GPIO1_B0..B3`，将 `d8..d17` 引脚留给 `i2s_8ch_1`。复位 `GPIO0_C4`（低有效），像素时钟 `7,079,400 Hz`，背光 `&pwm1`（40 kHz，17 级）；通过 `06-display-mcu-panel-and-logo.patch` 将启动 DRM Logo 直接拷贝至 `/dev/fb0` 供 `bootanim` 与 `system-ui` 平滑接管。
+- **ST1633i 电容触摸屏**：`i2c2@0x55`（100 kHz），`st1232` 驱动；供电由 `vcc_touch`（`GPIO0_B5`，高有效）管理，中断 `GPIO2_A4`（下降沿），复位 `GPIO2_A5`（低有效）；休眠时清除触点与 PM QoS 并断电，唤醒后重新校准。
 
 ---
 
-## 6. 电源管理：RK816 PMIC 与电池保护
+## 5. 音频：8 麦克风阵列与内置 Codec
 
-### 6.1 电源树与电池参数
-- **PMIC 芯片**：Rockchip RK816，挂接 `i2c1`（400 kHz）地址 `0x1a`，中断引脚 `GPIO0_A6`（低有效，上拉），配置为 `rockchip,system-power-controller` 与 `wakeup-source`，关联 `&u2phy` 作为 USB 插入检测 `extcon`。
-- **稳压输出（Regulators）**：
-  - `DCDC_REG1` (`vdd_core`)：0.7125–1.45 V（CPU 核心，休眠关闭）
-  - `DCDC_REG2` (`vdd_logic`)：0.7125–1.45 V（逻辑供电，休眠保持 1.0 V）
-  - `DCDC_REG3` (`vcc_ddr`)：DDR 供电（常开）
-  - `DCDC_REG4` (`vcc_io`)：3.3 V（休眠降至 3.0 V）
-  - `LDO_REG1` (`vcc_1v8_codec`) / `LDO_REG2` (`vcc_1v8`)：1.8 V（休眠保持）
-  - `LDO_REG3` (`vdd_10`)：1.0–1.8 V；`LDO_REG5` (`vccio_3v3`)：1.8–3.3 V（休眠关闭）
-  - 另含 `vccio_sd`（`GPIO0_B7` 切换 1.8 V / 3.3 V）。
-- **电芯与电量计参数**：设计容量 `2100 mAh`（`design_qmax = 2310`）、内阻 `110 mΩ`、采样电阻 `10 mΩ`、最大充电电压 `4350 mV`、最大输入电流 `2000 mA`、最大充电电流 `1800 mA`、关机阈值 `3500 mV`、21 点 OCV 曲线（`3547 mV..4305 mV`）。
+### 5.1 6×PDM + 2×AC107 8 麦阵列
+物理坐标定义于 [`board/rk3308-e1.toml`](../board/rk3308-e1.toml)（PDM 包络 `92.1 × 32.0 mm`），采集声卡按 `pdm` 动态发现：
 
-### 6.2 充电保护与安全关机补丁
-- **内核原生电荷上限与阶梯平滑充电**（[`bsp/kernel/drivers/rk816-battery-charge-protect.patch`](../bsp/kernel/drivers/rk816-battery-charge-protect.patch)，应用于 Linux `drivers/power/supply/rk816_battery.c`）：
-  - `battery/charge_control_end_threshold` 接受 **50..100%**，默认 **90%**；达到上限时清除 `CHRG_EN`，仅停止电芯充电，保持外部输入向 `VCC_SYS` 供电。电量降至上限减 **5%** 时恢复充电；设置 **100%** 时取消人为上限。UI 通过原生 sysfs 写入策略，无用户态常驻电池守护进程。
-  - 外部供电状态同时检测 `usb_in`、`ac_in` 与 `dc_in`；当 USB/AC/DC 均断开时恢复 `CHRG_EN`，避免下次接线无法充电。达到上限后电池状态报告为 `Not charging`。
-  - `battery/smooth_charge` 接受 `0` / `1`，默认开启；内核监测工作队列按电量与温度设置输入限流：**<10%**、**≥85%** 或 **≥42°C** 时 **450 mA**，**75..84%** 时 **850 mA**，其余情况 **1250 mA**。关闭平滑充电后，AC/DC 使用配置的输入电流，USB 使用 **450 mA**。
-  - 过放保护同样位于内核：仅在 USB/AC/DC 均不在线时，连续 **3 次**监测满足电量 **≤3%** 且平均电压 **<3450 mV**，调用 `orderly_poweroff(true)` 安全关机；条件不再满足时清零计数。
-- **彻底关机修复**（[`bsp/kernel/drivers/rk816-power-off-prepare.patch`](../bsp/kernel/drivers/rk816-power-off-prepare.patch)）：
-  - 将 RK816 关机迁移至可睡眠的 `SYS_OFF_MODE_POWER_OFF_PREPARE` 回调，在 `syscore_shutdown` 前通过 I2C 正确屏蔽/清除 RK808 兼容 RTC 中断寄存器并写入 `RK816_DEV_CTRL_REG` `DEV_OFF`，同时保留电源键和 USB 插拔唤醒。
+| 通道 | 类型 | 板级坐标 `(x, y, z)` mm | 标定状态 | 通路 |
+| --- | --- | --- | --- | --- |
+| `0..5` | PDM | `(92.1,32)`, `(46.9,32)`, `(0,32)`, `(0,0)`, `(46.9,0)`, `(92.1,0)` | 已实测 | `&pdm_8ch`（`pdm_m2_clk` + `sdi0..sdi3`） |
+| `6..7` | AC107 | `(35.0, 44.0, 0.0)` / `(57.0, 44.0, 0.0)` | 占位近似值 | 顶部主麦 → `i2c1@0x36` AC107 PDM 桥接至 `&pdm_8ch` |
+
+- 偏置与 I2C 使能：`GPIO2_B0`（`mic-bias`，常高）、`GPIO0_B0`（`i2c-pdn`，常高）。
+- **生产路径**：用户态经 `/dev/i2c-1`（`0x36`）初始化 AC107 后从 PDM 声卡同步采集 8 通道 24-bit PCM，由 `rec-core` 对 ch6–7 施加 `+18.06 dB` 校准补偿。[`bsp/kernel/drivers/ac107/`](../bsp/kernel/drivers/ac107/) 与设备树 `ac107-sound`（`i2s_8ch_1` mode1）作为候选直连驱动保留（详见 [`bsp/kernel/dts/README.md`](../bsp/kernel/dts/README.md)）。
+
+### 5.2 RK3308B Rev-B 内置 Codec 与扬声器功放
+- `&acodec` + `&i2s_8ch_2`（`rockchip,rk3308-acodec`，支持 `rockchip,hp-jack-reversed`）。
+- 扬声器 PA `GPIO0_A5`（高有效），耳机切换 `GPIO0_A1`（高有效）；`pa-ctl-delay-ms = 150`、`post-power-down-delay-ms = 50`；`03-audio-rk3308b-speaker.patch` 提供 Rev-B 兼容、防爆音时序与关机静音。
 
 ---
 
-## 7. 指示灯、震动马达与物理按键
+## 6. 无线：RTL8723DS Wi-Fi / 蓝牙共存
 
-### 7.1 RGB 指示灯（AW2015 / AW2013）与录音键红灯
-- **机身 RGB 状态灯**：挂接 `i2c2` 地址 `0x45`，包含 `red` / `green` / `blue` 三个通道（单通道上限 `15 mA`）。
-  - 内核通过 [`bsp/kernel/drivers/leds-aw2013-allow-aw2015-id.patch`](../bsp/kernel/drivers/leds-aw2013-allow-aw2015-id.patch) 放行芯片 ID `0x09`（兼容 E1 实装 AW2013 变体），U-Boot 离线充电驱动同时兼容 ID `0x31`（AW2015）、`0x09` 与 `0x33`，呈现琥珀色呼吸（充电中）与翡翠绿常亮（≥90% 满电）。
-- **录音键单色红灯 (`key_led`)**：连接 `GPIO0_A7`（高有效），内核通过 `pwm-gpio` + `pwm-leds` 暴露为 `/sys/class/leds/key_led`（周期 5 ms，最大亮度 255，默认关闭）。
-  - 在 U-Boot `rk_board_init` 中默认拉低关闭，进入 RockUSB Loader 模式时主动点亮以提示刷机状态。
-
-### 7.2 震动马达（ERM）
-- 连接 `GPIO0_C0`（高有效），内核通过 `gpio-vibrator` 暴露为标准 evdev 力反馈设备（`EV_FF` / `FF_RUMBLE`）。
-- U-Boot 在早期初始化即拉低 `GPIO0_C0` 防止乱震；常规开机时于 `rk_board_late_init` 触发 180 ms 开机震动提示，离线充电入口则自动跳过震动。
-
-### 7.3 物理按键映射
-- **电源键 (`KEY_POWER`)**：由 RK816 PMIC `pwrkey` 提供，支持唤醒、息屏/亮屏、长按电源菜单。
-- **5 枚 SARADC 阶梯按键**（`&saradc` 通道 1，`1.8 V` 参考电压，20 ms 轮询，`keyup-threshold = 1.8 V`）：
-  - [`bsp/kernel/drivers/adc-keys-debounce.patch`](../bsp/kernel/drivers/adc-keys-debounce.patch) 增加连续两次相同采样确认机制，消除按下/松开电压爬坡瞬间的误触键码。
-
-  | 按键标签 | Linux 键码 | 触发电压阈值 | 常见用途（完整系统 / 极简模式 / 翻页笔） |
-  | --- | --- | --- | --- |
-  | `mode` | `KEY_MODE` (`373`) | `1,130,000 µV` | 模式切换 / 极简模式打标 / 翻页笔黑屏 (`B`) |
-  | `play` | `KEY_PLAY` (`207`) | `901,000 µV` | 录音启停与暂停 / 翻页笔放映 (`F5`) |
-  | `micmute` | `KEY_MICMUTE` (`248`) | `624,000 µV` | 降噪切换 / 极简模式停止落盘 / 翻页笔退出 (`Esc`) |
-  | `vol-down` | `KEY_VOLUMEDOWN` (`114`) | `300,000 µV` | 音量减 / 极简菜单关机 / 翻页笔下一页 (`PageDown`) |
-  | `vol-up` | `KEY_VOLUMEUP` (`115`) | `18,000 µV` | 音量加 / 极简菜单回完整系统 / 翻页笔上一页 (`PageUp`) |
-- 另有按键板电源/使能 GPIO hog `GPIO2_A7`（`key-pdn`，常高）。
+- **Wi-Fi（`&sdio`，`rtw88_8723ds`）**：4-bit 50 MHz；复位 `GPIO0_A2`（低有效，200 ms 延时）并挂接 `rk816-clkout2` 32.768 kHz 时钟保活，唤醒中断 `GPIO0_A0`（高有效）。`07` 补丁补齐空白 eFuse 与单天线共存参数，`05` 补丁在深度休眠前卸载 SDIO 并在唤醒后重枚举；用户态由 `iwd` 管理。
+- **蓝牙（`&uart4`，`realtek,rtl8723ds-bt` serdev）**：硬件流控 RTS/CTS，使能 `GPIO4_B3`、唤醒 `GPIO4_B4`；`07` 补丁将 `SCLK_UART4_SRC`/`MUX` 锁定为 `xin24m`（24 MHz，1.5 Mbps 零误差）；配套 51 字节板级配置 [`system/alpine/overlay/lib/firmware/rtlbt/rtl8723d_config`](../system/alpine/overlay/lib/firmware/rtlbt/rtl8723d_config)。
 
 ---
 
-## 8. 明确不存在的硬件
+## 7. 电源管理：RK816 PMIC 与电池保护
 
-- **无环境光传感器（ALS）**：搜狗 E1 硬件及 `i2c1` / `i2c2` 总线上均未配备任何光线传感器芯片，因此系统不提供自动环境光调光功能；屏幕亮度由用户手动调节，并受低电量守护（25% 上限）与自动息屏超时控制。
-- **无 SD 卡槽与 HDMI/显示扩展接口**：存储完全依赖板载 8-bit eMMC，显示输出仅限板载 320×320 MCU-8080 屏幕。
-- **USB 仅支持外设模式 (`dr_mode = "peripheral"`)**：`&usb20_otg` 仅用于 USB Device Gadget 与 RockUSB 刷机，不支持 USB Host 外接设备。
+- **PMIC**：RK816（`i2c1@0x1a`，中断 `GPIO0_A6`，关联 `&u2phy` `extcon`），稳压输出覆盖 `vdd_core` / `vdd_logic` / `vcc_ddr` / `vcc_io` / `vcc_1v8_codec` / `vcc_1v8` / `vdd_10` / `vccio_3v3`，外加 `vccio_sd`（`GPIO0_B7`）与 `vcc_touch`（`GPIO0_B5`）。
+- **电芯参数**：`2100 mAh`（`design_qmax = 2310`）、内阻 `110 mΩ`、采样电阻 `10 mΩ`、最大充电电压 `4350 mV`、关机阈值 `3500 mV`、21 点 OCV 曲线。
+- **内核保护与真关机（`04-power-rk816-pmic-and-battery.patch`）**：
+  - `charge_control_end_threshold`（`50..100%`，默认 `90%`，5% 迟滞）达上限后清除 `CHRG_EN` 停充电池并维持外部供电给系统；
+  - `smooth_charge` 按电量与温度分档步进调节电池充电电流（`CHRG_CUR_SEL`）；
+  - 离电连续 3 次 `≤3%` 且 `<3450 mV` 时由内核触发 `orderly_poweroff()` 安全关机；
+  - 关机经 `SYS_OFF_MODE_POWER_OFF_PREPARE` 清除 RTC 中断、向 `DATA18` 写入 `0x5a` 干净关机标记（重启时清零），随后写入 `DEV_OFF`。
+
+---
+
+## 8. 指示灯、震动马达与物理按键
+
+- **AW2015 RGB（`i2c2@0x45`，ID `0x09`）**：三通道各上限 `15 mA`，由内核 `pattern` trigger 驱动；主线 U-Boot 离线充电驱动 SOC 连续渐变与电流分档呼吸灯。
+- **录音键红灯（`key_led`，`GPIO0_A7`）**：PWM 模拟（周期 5 ms）；Loader 或 Maskrom 模式常亮指示。
+- **震动马达（ERM，`GPIO0_C0`）**：`gpio-vibrator` 驱动，U-Boot 早期即拉低静默。
+- **物理按键**：电源键由 RK816 `pwrkey` 提供；5 枚 SARADC 按键挂接 `&saradc` ch1（`1.8 V` 参考，20 ms 轮询，双采样防抖，按键板使能 `GPIO2_A7`）：
+
+| 标签 | Linux 键码 | 触发电压 | 常见用途 |
+| --- | --- | --- | --- |
+| `mode` | `KEY_MODE` (`373`) | `1,130,000 µV` | 打标（MARK）/ 遥控自定义键 |
+| `play` | `KEY_PLAY` (`207`) | `901,000 µV` | 录音启停与暂停 / 遥控自定义键 |
+| `micmute` | `KEY_MICMUTE` (`248`) | `624,000 µV` | 停止保存 / 遥控自定义键 |
+| `vol-down` | `KEY_VOLUMEDOWN` (`114`) | `300,000 µV` | 音量减 / **开机按住进入 RockUSB Loader（`2207:330d`）** |
+| `vol-up` | `KEY_VOLUMEUP` (`115`) | `18,000 µV` | 音量加 / 极简模式保存并重启回完整系统 |
+
+---
+
+## 9. 硬件规格边界
+
+- **亮度调节**：屏幕亮度通过手动滑块控制（机身无环境光传感器）。
+- **存储与显示**：存储为板载 8-bit eMMC，显示输出为板载 320×320 MCU-8080 屏幕。
+- **USB 角色**：`&usb20_otg` 工作于外设模式（`dr_mode = "peripheral"`），提供 Charge / MTP / UAC2 / ADB 及 RockUSB 刷机接口。
+
+---
+
+## 10. 硬件与移植踩坑备忘
+
+### 1. DDR 版本不匹配
+- 公开的 RK3308 `DDR V2.07` 在部分或本机主板上初始化后会导致后续 `0x0472` 加载阶段卡死。
+- 本机实测必须使用从原厂 IDB（`LBA 68`）提取的 **`DDR V1.29`**（以连续 RC4 流封装为 `0x0471`）；不同批次主板如遇初始化不兼容，可通过 `E1Flasher` 切换双 DDR 版本进行救砖。
+
+### 2. SPL 刷写变砖风险与先测后刷
+- 改写 eMMC IDB（`LBA 64..0x1FFF`）存在直接变砖风险。任何新版 SPL 都必须先通过易失 Maskrom（`0xFF subcode=3`）配合 `0x0471` / `0x0472` 进行纯内存加载验证，确认既能正常拉起 U-Boot、又能在异常时可靠退回 Maskrom 后，方可考虑写盘。
+- 日常使用建议保留原厂 IDB，或借助 `E1Flasher` 自动比对 SPL 版本，做到非必要不更新。
+
+### 3. 电源、充电与看门狗
+- **真关机与防误重启**：RK816 关机必须在可睡眠上下文执行 `power_off_prepare`（清除 RTC 中断并写入电池保持寄存器 `DATA18 (0xF2)` 标记）后再置 `DEV_OFF`，否则易出现关机后自动拉起或离线充电误判。
+- **限流寄存器选择**：平滑充电限流必须调节电池充电电流 `CHRG_CUR_SEL` 与硬件 CV 上限，切勿拉低 `USB_CTRL_REG (0xA1)` 的整机输入轨限流，否则高负载或插电瞬间会引发系统掉压死机。
+- **看门狗作用范围**：60 秒 `dw_wdt` 仅在常规系统启动链路中启用；极简模式、Loader 与离线充电阶段保持关闭，常规系统在主动关机或深度休眠前必须向 `/dev/watchdog` 写入 `'V'` 正常关闭。
+
+### 4. 麦克风位置与异构阵列
+- 主板 6 颗 PDM 全向硅麦实际呈 **`32.0 mm × 92.1 mm` U 型外圈排列**，并非等距圆形阵列。
+- 机身顶部 2 颗 AC107 指向麦以 PDM 桥接模式接入 `PDM_SDI3`（对应 `ch6–ch7`），实测灵敏度比主板 PDM 麦高约 **`18 dB`**，需在波束成形前做增益校准；同时这两颗顶部麦的精确声学相位中心目前为几何近似值，尚未经过消声室标定。
+
+### 5. ST7796S 8080 MCU 屏幕
+- **色序与 GRAM 对齐**：屏幕色序依赖 `MADCTL (0x36 = 0x1000148)` 配合标准 RGB BMP；跨阶段（U-Boot → Linux）交接或休眠唤醒若中途打断 MCU-8080 帧传输，会导致 GRAM 字节错位（整屏偏绿/偏洋红或画面约 5% 卷绕），需在暂停 VOP 后重发 `0x2A / 0x2B / 0x2C` 重新对齐窗口。
+- **息屏与休眠安全**：深度挂起或息屏前严禁调用 `FBIOBLANK(FB_BLANK_POWERDOWN)`（会引发 RK3308 VOP 休眠死锁），仅平滑关闭 PWM 背光即可。

@@ -1,169 +1,129 @@
 # 编译、签名、OTA 发布与刷机指南
 
-SogouOS 的所有上游源码与模型均锁定在 [`sources.lock`](../sources.lock)，支持 **本地 Nix 可复现构建** 与 **GitHub Actions 全自动构建签名发布** 两种完全一致的路径。
+本仓库采用 **Rust (`cargo`) + LLVM (`clang`/`lld`) + `just`** 工具链。全部固件编译、rootless 根文件系统组装与签名打包由 [`crates/xtask`](../crates/xtask/) 统一编排，在 **Nix** 与 **常规 Linux 宿主机** 下共用同一套锁文件与命令。
 
 ---
 
-## 1. 上游源码锁定清单（`sources.lock`）
+## 1. 锁文件管理（`flake.lock` + `Cargo.lock`）
 
-构建前需确保外部上游源码目录严格检出到 [`sources.lock`](../sources.lock) 指定的 40 位提交哈希：
+仓库维护两份自动生成锁文件以保证构建可复现：
 
-| 组件 | 仓库 / 下载地址 | 锁定提交 / 校验 | 默认工作目录（`$BUILD` 下） |
-| --- | --- | --- | --- |
-| **U-Boot** | `https://github.com/rockchip-linux/u-boot.git` | `1c535d65b8509f388d09e49fb6961f49fda35a1d` | `$BUILD/u-boot-rk` |
-| **Linux 6.12.69** | `https://github.com/rockchip-linux/kernel.git` | `470f9dccbdc42e7b8a824d0a5c5640a10e9457d2` | `$BUILD/kernel-6.12` |
-| **LVGL 9.2** | `https://github.com/lvgl/lvgl.git` | `933b2352bfec08b231e289546286aa0ef63d5ef8` | `$BUILD/lvgl` |
-| **uMTP-Responder** | `https://github.com/viveris/uMTP-Responder.git` | `8f20c6f8d47d1057c9793aa23bd0a678d54084e3` | `$BUILD/uMTP-Responder` |
-| **RNNoise (v0.2)** | `https://github.com/xiph/rnnoise.git` | `904a876dce1f9ab8860c0a5000ed151f9f6eef58`（系统工具链构建另应用修复 `372f7b4b76cde4ca1ec4605353dd17898a99de38`） | `$BUILD/rnnoise` |
-| **RNNoise 模型** | `https://media.xiph.org/rnnoise/models/rnnoise_data-0b50c45.tar.gz` | SHA-256 `4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43` | 下载至 `$BUILD/rnnoise/` |
-
-默认工作目录为仓库下的 `.work/`，可通过 `SOGOU_WORK_DIR` 覆盖；产物目录通过 `SOGOU_OUT_DIR` 指定。
-
----
-
-## 2. 本地 Nix 完整构建步骤
-
-### 2.1 前置要求
-- Linux x86_64 主机（WSL2 / NixOS / 常见 Linux 发行版），已安装 `nix` 并启用 flakes。
-- Alpine rootfs 使用签名 APK 交叉组装与 rootless 文件系统打包，不需要 `sudo`、挂载、`chroot` 或模拟器。
-
-### 2.2 拉取锁定上游源码
-
-```bash
-export SOGOU_WORK_DIR=/tmp/opencode/sogou-e1-build
-export SOGOU_OUT_DIR=/tmp/opencode/sogou-e1-build/out
-nix develop --command just fetch
-```
-
-### 2.3 编译底层与用户态二进制
-
-Nix 与 just 是同级入口，均由 Meson 管理构建；Python 3 构建器不递归进入 Nix 或执行主机 shell 脚本。用户态使用 LLVM Clang/LLD 23.1.5 与 AArch64 musl，Linux 内核保留上游 Kbuild，旧版 U-Boot proper 使用兼容 GCC。
-
-```bash
-# Linux 内核、DTB、模块、boot.img 与 resource.img
-JOBS=8 nix develop --command just kernel debug
-# U-Boot proper；Meson 先生成其校验所需的内核 DTB 与资源
-JOBS=8 nix develop --command just uboot debug
-# 全部用户态组件与五个 UI 应用插件
-JOBS=8 nix develop --command just packages debug
-# 四项原生 Meson ASan/UBSan 主机测试
-JOBS=8 nix develop --command just test
-```
-
-Meson 的 `bsp/kernel/`、`bsp/uboot/` 与 `system/alpine/` 子树通过 `depend_files` 跟踪配置、补丁、驱动、启动资源、overlay 与 Python 模块。
-
-### 2.4 构建根文件系统（Debug vs Release）
-
-```bash
-# Debug 配置：可写 ext4 (userdebug)，默认开启 SSH，持久化日志
-JOBS=8 nix develop --command just rootfs debug
-
-# Release 配置：只读 LZ4HC EROFS (user)，默认关闭 SSH，内存 tmpfs 日志
-JOBS=8 nix develop --command just rootfs release
-```
-
-- 如需修改版本标识，可传入环境变量 `SOGOU_BUILD_ID=SE1A.261204.001`（必须匹配 `^SE1A\.[A-Za-z0-9._-]+$`；未指定时由 `tools/build/version.py` 生成）。
-- 若已完成过一次 Alpine 组装，仅修改了 overlay、内核模块或应用二进制，可直接使用 Python 构建器的 `--repack` 重打包现有 staging：
-  ```bash
-  nix develop --command python3 system/alpine/build_rootfs.py --repack --profile release
-  ```
-
-### 2.5 打包 OTA 升级包 vs 完整 Windows 工厂刷机包
-
-Meson 的 `ota` 目标串联内核、U-Boot、用户态、rootfs 与签名。`system/alpine/pack_ota.py` 保留已有产物的独立打包与 Windows 工厂包接口：
-
-| 模式 | 命令示例 | 说明与前置条件 |
+| 锁文件 | 锁定范围 | 说明 |
 | --- | --- | --- |
-| **仅打包已有产物（纯仓库模式）** | `nix develop --command python3 system/alpine/pack_ota.py --ota-only --profile release` | 无需原厂闭源 `oem.img`；生成 `sogou-e1-<BUILD_ID>.raucb`、`.sha256`、`boot_a.img`、`rootfs_a.img`、`resource.img`、`uboot.img`。 |
-| **生成完整 Windows USB 工厂包** | `SOGOU_STOCK_OEM=/path/to/oem.img nix develop --command python3 system/alpine/pack_ota.py --profile release` | 在 release OTA 构建完成后打包；生成 `boot_slot_b.img`、`data.img`、12 分区 GPT、`tools/flasher/plans/debian13_ab.json` 与 `sogou-e1-debian13-v3-windows.zip`。要求传入原厂 `oem.img` 且校验 SHA-256 为 `54d1027a41a22d0fd11cdc5f87d25fe8dc3371a180570720c34f99b48c8f7e37`。 |
-| **完整构建并打包 OTA** | `JOBS=8 nix develop --command just ota release` | Meson 按依赖图完成全部构建，再由 Python 打包并验证签名。 |
+| [`flake.lock`](../flake.lock) | `nixpkgs` 工具链与 [`flake.nix`](../flake.nix) 声明的上游源码分支（`linux-rockchip`、`u-boot`、`umtprd`、`adbd`、`odas`） | 唯一上游版本真源；Nix 直接使用，常规宿主机由 `just fetch` 读取该 JSON 拉取同一提交 |
+| [`Cargo.lock`](../Cargo.lock) | 根工作区（`crates/*`）的 Rust 依赖 | 由 `cargo --locked` 严格校验 |
+
+工作目录与产物目录默认为 `.work/` 与 `out/`，可通过 `E1_WORK_DIR` 与 `E1_OUT_DIR` 覆盖。
 
 ---
 
-## 3. RAUC 签名 PKI 与 `RAUC_SIGNING_KEY_PEM` 配置
+## 2. 本地构建
 
-### 3.1 公私钥分离原则
-- **公开信任锚与发布证书**（可提交至仓库，安装于固件 `/etc/rauc/keyring.pem`）：
-  - `system/keys/rauc-ca.cert.pem`（Root CA，RSA 4096）
-  - `system/keys/rauc-release.cert.pem`（Release Signer，`CA:FALSE`，`extendedKeyUsage=critical,codeSigning`）
-- **私钥**（**绝不提交至 Git、绝不打入固件或 Windows ZIP**）：
-  - `system/keys/rauc-ca.key.pem`（离线冷备份，仅在轮换发布证书时使用）
-  - `system/keys/rauc-release.key.pem`（仅本地离线保管，或作为 GitHub Secret 注入 CI）
+### 2.1 使用 Nix（推荐）
 
-### 3.2 本地生成自定义 PKI（适用于 Fork 自建固件）
-若你正在维护自己的 Fork，可在清空或移走 `system/keys/rauc-*.pem` 后运行：
+在启用 flakes 的 `x86_64-linux` / `aarch64-linux` 主机上，[`flake.nix`](../flake.nix) 自动提供全部交叉编译与 rootless 打包环境：
+
 ```bash
-python3 system/alpine/prepare_rauc_keys.py
+# 运行工作区检查与单元测试
+nix flake check
+nix develop --command just test
+
+# 交叉编译 AArch64 musl 应用与原生 C 组件（adbd / umtprd / odas）
+nix build
+
+# 在开发环境中执行完整构建
+nix develop --command just all
 ```
-脚本会自动生成 4096-bit RSA 根 CA 与带 `Code Signing` 扩展用途的发布证书并校验公私钥匹配。
 
-### 3.3 主机端校验签名包
-未加载设备 `system.conf` 的主机版 RAUC 默认以 S/MIME 校验证书，会拒绝 Code Signing 证书。验证时必须显式指定用途：
+### 2.2 常规 Linux 宿主机
+
+在宿主机安装以下工具后即可直接运行 `just`：
+- **核心工具链**：`cargo` / `rustc`（含 `aarch64-unknown-linux-musl` target）、`clang`、`ld.lld`、`llvm-ar`、`llvm-objcopy`、`llvm-ranlib`、`just`。
+- **构建与打包工具**：`apk`（`apk-tools`）、`fakeroot`、`rauc`、`mke2fs`、`mkfs.erofs`、`dtc`、`swig`、`openssl`、`cmake`、`ninja`、`make`、`bison`、`flex`、`bc`、`lz4`、`kmod`、`curl`、`git`、`patch`。
+
 ```bash
-rauc info --confopt=keyring:check-purpose=codesign \
+just fetch        # 按 flake.lock 拉取上游源码
+just check        # 工作区编译检查
+just test         # 工作区单元测试
+just preview      # 桌面 Slint 实时预览
+just all          # 端到端构建并签名打包 OTA
+```
+
+### 2.3 `just` 构建目标一览（[`justfile`](../justfile)）
+
+以下命令在 Nix（`nix develop --command just <target>`）与常规宿主机下行为一致：
+
+| 命令 | 说明 |
+| --- | --- |
+| `just fetch` | 解析 `flake.lock` 拉取内核、U-Boot、`umtprd`、`adbd`、`odas` 源码 |
+| `just check` | 执行 `cargo check --workspace` |
+| `just test` | 运行工作区全部主机测试 |
+| `just preview` | 启动桌面 `system-ui` 预览（支持 `--render-dir <DIR>` 导出 320×320 PNG） |
+| `just packages [release\|debug]` | 交叉编译全部 Rust 应用及 `adbd`、`umtprd`、`odas` |
+| `just kernel` | 应用 `bsp/kernel/patches/01-..07-*.patch` + `ac107`，以 `-mtune=cortex-a35` 编译 Linux 6.12 内核、模块与 DTB |
+| `just uboot` | 编译主线 U-Boot `v2026.10` SPL、带原厂 BL31 的 SHA-256 FIT（`u-boot.itb`）与 `boot.scr` |
+| `just rootfs [release\|debug]` | Rootless 组装签名 Alpine `edge` 根文件系统（`release` 为只读 LZ4HC `EROFS`，`debug` 为可写 `ext4`） |
+| `just ota [release\|debug]` | 生成冗余 `uboot_env.img`、`boot_slot.img` 与签名 RAUC `verity` 升级包（含 `uboot` + `boot` + `rootfs`） |
+| `just all` | 串行执行 `fetch` → `packages` → `kernel` → `uboot` → `rootfs` → `ota` |
+| `just clean` | 清理构建缓存与临时目录 |
+
+> 可通过 `E1_TAG_OVERRIDE=SE1A.261207.001` 固定构建号，通过 `JOBS=8` 指定并行度。
+
+---
+
+## 3. RAUC 签名 PKI 与校验
+
+### 3.1 公私钥分离
+- **公开证书**（提交于仓库，装入固件 `/etc/rauc/ca.cert.pem`）：`system/keys/rauc-ca.cert.pem`（Root CA）与 `system/keys/rauc-release.cert.pem`（发布签名证书）。
+- **私钥**（保持离线与 gitignored）：`system/keys/rauc-ca.key.pem` 与 `system/keys/rauc-release.key.pem`（仅本地离线保管或通过 GitHub Secret `RAUC_SIGNING_KEY_PEM` 注入 CI）。
+
+### 3.2 主机端验签
+
+```bash
+rauc info --confopt=keyring:check-purpose=any \
   --keyring=system/keys/rauc-ca.cert.pem \
-  /tmp/opencode/sogou-e1-build/out/sogou-e1-<BUILD_ID>.raucb
+  out/e1-<BUILD_ID>.raucb
 ```
 
----
-
-## 4. GitHub Actions 自动构建与发布（`.github/workflows/release-ota.yml`）
-
-仓库内置 [`release-ota.yml`](../.github/workflows/release-ota.yml)，在 `ubuntu-24.04` runner 上设置 `SOGOU_USE_SYSTEM_TOOLS=1` 执行完整无人工干预的 AArch64 交叉编译、签名与发布。
-
-### 4.1 一次性配置 Secret
-1. 确保仓库的 `system/keys/rauc-ca.cert.pem` 与 `system/keys/rauc-release.cert.pem` 已提交。
-2. 在 GitHub 仓库进入 **Settings → Secrets and variables → Actions → New repository secret**：
-   - Name: `RAUC_SIGNING_KEY_PEM`
-   - Value: 对应的 `rauc-release.key.pem` 完整 PEM 内容（工作流在签名期间以 `umask 077` 写入临时文件，无论成功与否均在退出与 `if: always()` 步骤使用 `shred --remove=unlink` 彻底销毁）。
-
-### 4.2 触发方式与发布产物
-- **自动发布（推荐）**：推送符合 `SE1A.*` 命名规则的 Git 标签，默认构建 **`release`（只读 EROFS）** 配置：
-  ```bash
-  git tag SE1A.261204.001
-  git push origin SE1A.261204.001
-  ```
-- **手动触发**：在 GitHub Actions 页面选择 **Build and release signed Sogou E1 OTA → Run workflow**，可自由选择 `profile`（`release` 或 `debug`），工作流将按 `SE1A.<YYMMDD>.<RUN_NUMBER>` 生成版本号。
-- **发布产出**：
-  - **GitHub Release 附件**（供设备端 `sogou-ota` 直接拉取）：`sogou-e1-<BUILD_ID>.raucb` 与 `sogou-e1-<BUILD_ID>.raucb.sha256`。
-  - **Workflow Artifact**（保留纯仓库 A/B 分区镜像）：`boot_a.img`、`rootfs_a.img`、`resource.img`、`uboot.img`。
+`just ota` 打包完成后会自动执行验签并生成 `out/ota.json`（记录各镜像 SHA-256 与冗余环境双副本 CRC32）。
 
 ---
 
-## 5. Windows 安全刷机流程（首次从原厂迁入 SogouOS）
+## 4. GitHub Actions 自动发布
 
-首次将搜狗 E1 从原厂固件切换至 12 分区 RAUC A/B 架构需要通过 Windows USB 刷入工厂包（此后所有系统升级均可直接通过 OTA 完成）：
+[`.github/workflows/release-ota.yml`](../.github/workflows/release-ota.yml) 基于 Nix Flakes 自动完成构建、签名与发布：
 
-1. 在 Windows 安装 Rockchip `rockusb.sys` 驱动，解压 `sogou-e1-debian13-v3-windows.zip`。
-2. **必须先执行离线预检（不打开 USB、不写设备）**：
-   ```powershell
-   .\rk_safe_flasher.exe --plan .\plans\debian13_ab.json --dry-run
-   # 或使用 PowerShell 封装脚本
-   .\flash_debian13.ps1 -DryRun
+1. 在仓库 **Settings → Secrets and variables → Actions** 配置 `RAUC_SIGNING_KEY_PEM`（对应的 `rauc-release.key.pem` 内容；签名时以 `umask 077` 写入临时文件并在退出时清理）。
+2. 推送 `SE1A.YYMMDD.NNN` 格式标签即可触发 **`release`（只读 `EROFS`）** 构建并发布 `.raucb` 与 `SHA256SUMS` 至 GitHub Releases：
+   ```bash
+   git tag SE1A.261207.001
+   git push origin SE1A.261207.001
    ```
-   确认输出 `Preflight PASSED. IDB LBA 34..0x1FFF hard guard active.` 且所有 12 项 SHA-256 与 GPT CRC32 校验通过。
-3. 将设备进入 RockUSB Loader 模式（进入后录音键 `GPIO0_A7` 红灯常亮、屏幕显示 Loader 图标），通过 USB 连接电脑，双击 `点我刷入_Debian13新固件.bat` 或运行：
-   ```powershell
-   .\flash_debian13.ps1 -Reboot
-   ```
-   `rk_safe_flasher.exe` 会先校验 eMMC 总容量严格等于 `60,620,800` 扇区，再按序写入各分区（**硬拦截 IDB LBA `34..0x1FFF` 且跳过 `trust` 与 `rootfs_b`**），最后写入 Backup GPT 与 Primary GPT。
 
 ---
 
-## 6. 恢复原厂固件（`v0.0.0` 脱敏原厂备份）
+## 5. Windows 安全刷机与首次迁入 8 分区 A/B
 
-如需将设备完整回滚至原厂分区布局与固件：
+首次从原厂固件迁入 8 分区 A/B 布局通过 Windows USB 刷入；此后升级直接经由无线 OTA 完成：
 
-1. 准备好你自己的原厂分区备份目录（或从仓库 `v0.0.0` 脱敏原厂备份 Release 获取的 `raw/` 分区镜像与 `stock_primary_gpt.bin` / `stock_backup_gpt.bin`），统一放置在本地目录 `<BACKUP_DIR>` 下。
-2. 检查刷机计划（如 `tools/flasher/plans/restore_stock.json`）中的镜像路径指向 `<BACKUP_DIR>` 中对应的 `part_00_uboot`..`part_08_userdata` 与原厂 GPT 文件，并先执行离线预检：
+1. 安装 Rockchip `rockusb.sys` 驱动，准备刷机包及刷机计划 JSON（8 分区 GPT 由 `cargo xtask gpt --layout clean` 生成并校验 CRC32）。
+2. **先执行离线预检**：
+   ```powershell
+   .\rk_safe_flasher.exe --plan <FLASH_PLAN_JSON> --dry-run
+   ```
+   确认输出 `Preflight PASSED. IDB LBA 34..0x1FFF hard guard active.` 且全部 SHA-256 与 GPT CRC32 校验通过。
+3. 开机按住 **`Vol-`** 连接电脑进入 RockUSB Loader（红灯常亮、USB 枚举为 `2207:330d`；双槽均损坏时 SPL 自动进入 Maskrom `2207:330e`）。
+4. 执行刷机：`rk_safe_flasher.exe` 校验 eMMC 容量等于 `60,620,800` 扇区，强制保护 IDB（`LBA 34..0x1FFF`）与 `trust`（`LBA 0x3000..0x3FFF`），按序写入分区后提交主备 GPT。
+
+---
+
+## 6. 恢复原厂固件（`v0.0.0`）
+
+1. 将个人原厂备份或 Releases `v0.0.0` 脱敏原厂恢复包放入本地 `<BACKUP_DIR>`。
+2. 先预检再于 Loader 模式下执行恢复：
    ```powershell
    .\restore_stock.ps1 -BackupDirectory "<BACKUP_DIR>" -DryRun
-   ```
-3. 确认预检通过且设备已处于 Loader 模式后执行回滚：
-   ```powershell
    .\restore_stock.ps1 -BackupDirectory "<BACKUP_DIR>" -Reboot
    ```
 
-> **回滚注意事项**：
-> - 原厂恢复计划会恢复 `uboot`、`trust`（计划显式声明 `allow_trust: true`）、`misc`、`boot_a/b`、`system_a/b`、`oem`、`userdata` 以及原厂主备 GPT，**依然严格保持原厂 IDB（LBA `34..0x1FFF`）不触碰**。
-> - 脱敏原厂固件备份**不包含**原厂 27 GiB `sdcard` 用户数据分区，回滚后原厂用户文件不会自动复原，请提前自行备份重要录音。
+> 原厂恢复同样保护 IDB（`LBA 34..0x1FFF`）；脱敏恢复包仅含系统分区，回滚前请通过 USB MTP 或 SSH 备份 `/data/recordings`。
