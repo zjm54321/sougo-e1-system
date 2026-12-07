@@ -1,0 +1,292 @@
+# spl: e1: immutable read-only A/B FIT loader and Maskrom fallback
+
+diff --git a/board/e1/rk3308/Makefile b/board/e1/rk3308/Makefile
+index 902e0f9d..5c99f7f0 100644
+--- a/board/e1/rk3308/Makefile
++++ b/board/e1/rk3308/Makefile
+@@ -1,2 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0+
+ obj-y += e1.o
++ifdef CONFIG_XPL_BUILD
++obj-y += spl.o
++endif
+diff --git a/board/e1/rk3308/spl.c b/board/e1/rk3308/spl.c
+new file mode 100644
+index 00000000..aaf5deda
+--- /dev/null
++++ b/board/e1/rk3308/spl.c
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Scheme 2: immutable SPL, read-only environment and whole-FIT staging. */
++#include <blk.h>
++#include <dm.h>
++#include <dm/device-internal.h>
++#include <fdt_support.h>
++#include <image.h>
++#include <mmc.h>
++#include <part.h>
++#include <spl.h>
++#include <asm/arch-rockchip/bootrom.h>
++#include <asm/io.h>
++#include <asm/unaligned.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++#include <u-boot/crc.h>
++#include <u-boot/sha256.h>
++
++#define FIT_STAGE	((void *)0x02000000)
++#define ENV_STAGE	((u8 *)0x01f00000)
++#define FIT_LIMIT	SZ_2M
++
++static bool env_valid(struct blk_desc *desc, u32 offset, u8 *buf)
++{
++	if (blk_dread(desc, offset / 512, CONFIG_ENV_SIZE / 512, buf) !=
++	    CONFIG_ENV_SIZE / 512)
++		return false;
++	return get_unaligned_le32(buf) ==
++		crc32(0, buf + 5, CONFIG_ENV_SIZE - 5);
++}
++
++static const char *read_env(struct blk_desc *desc)
++{
++	u8 *a = ENV_STAGE, *b = a + CONFIG_ENV_SIZE;
++	bool va = env_valid(desc, CONFIG_ENV_OFFSET, a);
++	bool vb = env_valid(desc, CONFIG_ENV_OFFSET_REDUND, b);
++
++	/* Same serial/wrap rule as mainline env_check_redund(), without writes. */
++	if (!va && !vb)
++		return NULL;
++	if (!va)
++		return (char *)b + 5;
++	if (!vb)
++		return (char *)a + 5;
++	if ((a[4] == 255 && b[4] == 0) ||
++	    (!(b[4] == 255 && a[4] == 0) && b[4] > a[4]))
++		return (char *)b + 5;
++	return (char *)a + 5;
++}
++
++static const char *env_value(const char *env, const char *key)
++{
++	const char *end, *nul;
++	size_t len = strlen(key);
++
++	if (!env)
++		return NULL;
++	end = env + CONFIG_ENV_SIZE - 5;
++	while (env < end && *env) {
++		nul = memchr(env, 0, end - env);
++		if (!nul)
++			break;
++		if (nul - env > len && !memcmp(env, key, len) && env[len] == '=')
++			return env + len + 1;
++		env = nul + 1;
++	}
++	return NULL;
++}
++
++static bool slot_enabled(const char *env, char slot)
++{
++	const char *v = env_value(env, slot == 'A' ? "BOOT_A_LEFT" : "BOOT_B_LEFT");
++	unsigned long left;
++	char *end;
++
++	if (!v)
++		return true;	/* Factory/default environment: both slots have tries. */
++	left = simple_strtoul(v, &end, 10);
++	return *v && !*end && left > 0;
++}
++
++static int verify_image(const void *fit, const char *name, ulong address,
++			const void **data, size_t *size)
++{
++	const char *algo, *comp;
++	const u8 *value;
++	u8 sum[SHA256_SUM_LEN];
++	ulong load;
++	int node, child, len, hashes = 0;
++
++	node = fdt_subnode_offset(fit, fdt_path_offset(fit, "/images"), name);
++	if (node < 0 || fit_image_get_emb_data(fit, node, data, size) || !*size)
++		return -EINVAL;
++	comp = fdt_getprop(fit, node, "compression", &len);
++	if (!comp || len != sizeof("none") || memcmp(comp, "none", len))
++		return -EINVAL;
++	if (address && (fit_image_get_load(fit, node, &load) || load != address))
++		return -EINVAL;
++	sha256_csum_wd(*data, *size, sum, CHUNKSZ_SHA256);
++	fdt_for_each_subnode(child, fit, node) {
++		algo = fdt_getprop(fit, child, "algo", &len);
++		if (!algo || len != sizeof("sha256") || memcmp(algo, "sha256", len))
++			return -EINVAL;
++		value = fdt_getprop(fit, child, "value", &len);
++		if (!value || len != sizeof(sum) || memcmp(sum, value, len))
++			return -EBADMSG;
++		hashes++;
++	}
++	return hashes ? 0 : -EBADMSG;
++}
++
++static bool prop_is(const void *fit, int node, const char *key,
++		    const char *value, int len)
++{
++	int size;
++	const void *p = fdt_getprop(fit, node, key, &size);
++
++	return p && size == len && !memcmp(p, value, len);
++}
++
++static int load_fit(struct blk_desc *desc, struct disk_partition *part,
++		    struct spl_image_info *image)
++{
++	const void *atf1, *atf2, *uboot, *dtb;
++	size_t n1, n2, nu, nd;
++	ulong fdest, blocks, size;
++	int config, node, count = 0, ret;
++	void *fit = FIT_STAGE;
++
++	if (part->blksz != 512 || !part->size ||
++	    blk_dread(desc, part->start, 1, fit) != 1 || fdt_check_header(fit))
++		return -EINVAL;
++	size = fdt_totalsize(fit);
++	if (size < sizeof(struct fdt_header) || size > FIT_LIMIT)
++		return -EFBIG;
++	blocks = DIV_ROUND_UP(size, 512);
++	if (blocks > part->size || blk_dread(desc, part->start, blocks, fit) != blocks ||
++	    fdt_check_full(fit, size))
++		return -EIO;
++
++	/* A bounded, embedded-data FIT; no unverified external read to SRAM. */
++	fdt_for_each_subnode(node, fit, fdt_path_offset(fit, "/images"))
++		count++;
++	config = fdt_path_offset(fit, "/configurations/conf-1");
++	if (count != 4 || config < 0 ||
++	    !prop_is(fit, config, "firmware", "atf@1", sizeof("atf@1")) ||
++	    !prop_is(fit, config, "loadables", "uboot@1\0atf@2",
++		     sizeof("uboot@1\0atf@2")) ||
++	    !prop_is(fit, config, "fdt", "fdt@1", sizeof("fdt@1")))
++		return -EINVAL;
++	ret = verify_image(fit, "atf@1", 0x40000, &atf1, &n1);
++	ret |= verify_image(fit, "atf@2", 0xfff82000, &atf2, &n2);
++	ret |= verify_image(fit, "uboot@1", CONFIG_TEXT_BASE, &uboot, &nu);
++	ret |= verify_image(fit, "fdt@1", 0, &dtb, &nd);
++	if (ret)
++		return ret;
++	if (n1 != 51200 || n2 != 8192 || nu > SZ_2M - SZ_64K ||
++	    nd > SZ_64K - 8192 || fdt_check_full(dtb, nd))
++		return -EINVAL;
++	node = fdt_path_offset(fit, "/images/atf@1");
++	if (!prop_is(fit, node, "entry", "\0\4\0\0", 4))
++		return -EINVAL;
++	node = fdt_path_offset(fit, "/images/uboot@1");
++	if (fit_image_get_entry(fit, node, &fdest) || fdest != CONFIG_TEXT_BASE)
++		return -EINVAL;
++
++	/* Finish every fallible operation before touching BootROM's SRAM. */
++	fdest = ALIGN(CONFIG_TEXT_BASE + nu, 8);
++	memcpy((void *)fdest, dtb, nd);
++	ret = fdt_open_into((void *)fdest, (void *)fdest, nd + 8192);
++	if (ret)
++		return ret;
++	ret = fdt_record_loadable((void *)fdest, 0, "uboot@1", CONFIG_TEXT_BASE,
++				 nu, CONFIG_TEXT_BASE, "standalone", "u-boot", "arm64");
++	if (ret)
++		return ret;
++	memcpy((void *)CONFIG_TEXT_BASE, uboot, nu);
++	memcpy((void *)0x40000, atf1, n1);
++	/* All four SHA-256 images verified; only now may SRAM be overwritten. */
++	memcpy((void *)0xfff82000, atf2, n2);
++	image->load_addr = 0x40000;
++	image->entry_point = 0x40000;
++	image->size = n1;
++	image->os = IH_OS_ARM_TRUSTED_FIRMWARE;
++	image->fdt_addr = (void *)fdest;
++	image->flags |= SPL_FIT_FOUND;
++	return 0;
++}
++
++static int e1_load_image(struct spl_image_info *image,
++			   struct spl_boot_device *bootdev)
++{
++	struct udevice *dev;
++	struct blk_desc *desc;
++	struct mmc *mmc;
++	struct disk_partition slots[2], oem;
++	const char *env, *order;
++	char first = 'A';
++	bool exists[2];
++	int i, slot, ret;
++
++	ret = uclass_get_device_by_seq(UCLASS_MMC, 0, &dev);
++	if (ret)
++		goto maskrom;
++	mmc = mmc_get_mmc_dev(dev);
++	ret = mmc_init(mmc);
++	if (ret)
++		goto maskrom;
++	/* RK3308B SPL FIFO overflows on multi-sector 8-bit 52 MHz reads. */
++	((struct mmc_config *)mmc->cfg)->b_max = 1;
++	desc = mmc_get_blk_desc(mmc);
++	if (!desc || desc->blksz != 512) {
++		ret = -ENODEV;
++		goto maskrom;
++	}
++	/* Always the user hardware partition, for both USB and eMMC IDB boot. */
++	if (desc->bdev && desc->hwpart != 0)
++		(void)blk_select_hwpart(desc->bdev, 0);
++	/* Bind/probe the block device before discovering its EFI GPT. */
++	if (desc->bdev)
++		(void)device_probe(desc->bdev);
++	part_init(desc);
++	env = read_env(desc);
++	order = env_value(env, "BOOT_ORDER");
++	if (order && (!strcmp(order, "B A") || !strcmp(order, "B")))
++		first = 'B';
++	exists[0] = part_get_info_by_name(desc, "uboot_a", &slots[0]) >= 0;
++	exists[1] = part_get_info_by_name(desc, "uboot_b", &slots[1]) >= 0;
++	for (i = 0; i < 2; i++) {
++		slot = (first == 'B') ^ i;
++		if (!exists[slot] || !slot_enabled(env, 'A' + slot))
++			continue;
++		printf("E1 SPL: trying uboot_%c\n", 'a' + slot);
++		ret = load_fit(desc, &slots[slot], image);
++		if (!ret)
++			return 0;
++		printf("E1 SPL: FIT rejected (%d)\n", ret);
++	}
++	/* Gate 1 only: once either A/B partition exists, never boot factory OEM. */
++	if (!exists[0] && !exists[1] &&
++	    part_get_info_by_name(desc, "oem", &oem) >= 0) {
++		ret = load_fit(desc, &oem, image);
++		if (!ret)
++			return 0;
++	}
++	ret = -ENOENT;
++maskrom:
++	printf("E1 SPL: no bootable FIT (%d), entering Maskrom\n", ret);
++	writel(0xc0000000, 0xff000000); /* GPIO0_A7, mux GPIO */
++	setbits_le32(0xff220000, BIT(7));
++	setbits_le32(0xff220004, BIT(7));
++	/* SPL keeps caches/interrupts off, and has not written SRAM on failure. */
++	back_to_bootrom(BROM_BOOT_ENTER_DNL);
++	return -EIO;
++}
++
++SPL_LOAD_IMAGE_METHOD("E1 A/B FIT", 0, BOOT_DEVICE_MMC1, e1_load_image);
+diff --git a/configs/e1-rk3308_defconfig b/configs/e1-rk3308_defconfig
+index da2e9616..85080a59 100644
+--- a/configs/e1-rk3308_defconfig
++++ b/configs/e1-rk3308_defconfig
+@@ -40,6 +40,10 @@ CONFIG_SPL_DM_MMC=y
+ CONFIG_SPL_RAM=y
+ CONFIG_SPL_LIBCOMMON_SUPPORT=y
+ CONFIG_SPL_LIBGENERIC_SUPPORT=y
++CONFIG_SPL_LIBDISK_SUPPORT=y
++CONFIG_SPL_EFI_PARTITION=y
++CONFIG_SPL_CRC32=y
++CONFIG_SPL_OF_LIBFDT_ASSUME_MASK=0x0
+ CONFIG_OF_LIVE=y
+ CONFIG_OF_LIBFDT=y
+ CONFIG_OF_SPL_REMOVE_PROPS="interrupt-parent"
+-- 
+2.56.1

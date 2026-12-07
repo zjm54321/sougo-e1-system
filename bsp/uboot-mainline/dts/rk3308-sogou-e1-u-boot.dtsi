@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0+
+#include "rk3308-u-boot.dtsi"
+
+/ {
+	chosen { u-boot,spl-boot-order = &emmc; };
+};
+
+&emmc { bootph-all; };
+&emmc_bus8 { bootph-all; };
+&emmc_clk { bootph-all; };
+&emmc_cmd { bootph-all; };
+&gpio3 { bootph-all; };
+&uart2 { bootph-all; };
+&uart2m0_xfer { bootph-all; };

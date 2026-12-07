@@ -1,0 +1,58 @@
+board_id = "rk3308-e1"
+model = "E1 Recorder"
+hostname = "e1-recorder"
+bt_alias = "E1 Recorder"
+ota_repo = "zjm54321/sougo-e1-system"
+rauc_compatible = "rk3308-e1"
+user = "sogou"
+
+[paths]
+state_dir = "/data"
+runtime_dir = "/run"
+config_dir = "/etc"
+prefix_dir = "/usr"
+system_state_dir = "/var/lib"
+os_release = "/etc/os-release"
+
+[storage]
+sector_bytes = 512
+disk_sectors = 60620800
+idb_guard_lba = [34, 8191]
+trust_guard_lba = [12288, 16383]
+uboot_env_offsets = [0x900000, 0x908000]
+uboot_env_size = 0x8000
+partitions = [
+  { label = "uboot_env", first_lba = 18432, sectors = 2048 },
+  { label = "uboot_a", first_lba = 20480, sectors = 4096, rauc_class = "uboot", bootname = "A" },
+  { label = "uboot_b", first_lba = 24576, sectors = 4096, rauc_class = "uboot", bootname = "B" },
+  { label = "boot_a", first_lba = 28672, sectors = 65536, rauc_class = "boot", bootname = "A" },
+  { label = "boot_b", first_lba = 94208, sectors = 65536, rauc_class = "boot", bootname = "B" },
+  { label = "rootfs_a", first_lba = 159744, sectors = 1048576, rauc_class = "rootfs", bootname = "A" },
+  { label = "rootfs_b", first_lba = 1208320, sectors = 1048576, rauc_class = "rootfs", bootname = "B" },
+  { label = "data", first_lba = 2256896, grow = true },
+]
+
+[usb]
+loader = "2207:330d"
+maskrom = "2207:330e"
+gadget_composite = "1d6b:0104"
+gadget_audio = "1d6b:0105"
+
+[audio]
+capture_card_match = "pdm"
+playback_card_match = "acodec"
+pdm_extent_mm = [92.1, 32.0]
+mic_geometry = [
+  { channel = 0, kind = "pdm", position_mm = [92.1, 32.0, 0.0], measured = true },
+  { channel = 1, kind = "pdm", position_mm = [46.9, 32.0, 0.0], measured = true },
+  { channel = 2, kind = "pdm", position_mm = [0.0, 32.0, 0.0], measured = true },
+  { channel = 3, kind = "pdm", position_mm = [0.0, 0.0, 0.0], measured = true },
+  { channel = 4, kind = "pdm", position_mm = [46.9, 0.0, 0.0], measured = true },
+  { channel = 5, kind = "pdm", position_mm = [92.1, 0.0, 0.0], measured = true },
+  { channel = 6, kind = "ac107", position_mm = [35.0, 44.0, 0.0], measured = false },
+  { channel = 7, kind = "ac107", position_mm = [57.0, 44.0, 0.0], measured = false },
+]
+
+[display]
+framebuffer = "/dev/fb0"
+backlight_class = "/sys/class/backlight"

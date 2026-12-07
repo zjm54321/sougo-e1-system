@@ -1,0 +1,5 @@
+patches/0001-e1-board-dts-and-motor-silence.patch
+patches/0002-e1-spl-ab-fit-and-maskrom-fallback.patch
+patches/0003-e1-vop-mcu-st7796s-display-and-loader-ux.patch
+patches/0004-e1-baremetal-offline-charging.patch
+patches/0005-e1-load-approved-bmps-from-ab-boot.patch

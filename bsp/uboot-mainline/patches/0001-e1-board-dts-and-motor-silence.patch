@@ -1,0 +1,338 @@
+# arm: rockchip: add E1 board and silence motor before DM init
+
+diff --git a/arch/arm/dts/rk3308-e1-u-boot.dtsi b/arch/arm/dts/rk3308-e1-u-boot.dtsi
+new file mode 100644
+index 00000000..d8bcf92b
+--- /dev/null
++++ b/arch/arm/dts/rk3308-e1-u-boot.dtsi
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include "rk3308-u-boot.dtsi"
++
++/ {
++	chosen { u-boot,spl-boot-order = &emmc; };
++};
++
++&emmc { bootph-all; };
++&emmc_bus8 { bootph-all; };
++&emmc_clk { bootph-all; };
++&emmc_cmd { bootph-all; };
++&gpio3 { bootph-all; };
++&uart2 { bootph-all; };
++&uart2m0_xfer { bootph-all; };
+diff --git a/arch/arm/dts/rk3308-e1.dts b/arch/arm/dts/rk3308-e1.dts
+new file mode 100644
+index 00000000..3193c599
+--- /dev/null
++++ b/arch/arm/dts/rk3308-e1.dts
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/dts-v1/;
++#include "../../../dts/upstream/src/arm64/rockchip/rk3308.dtsi"
++
++/ {
++	model = "E1 Recorder (RK3308B)";
++	compatible = "e1,rk3308b", "rockchip,rk3308";
++
++	aliases {
++		mmc0 = &emmc;
++		i2c1 = &i2c1;
++		i2c2 = &i2c2;
++	};
++	chosen { stdout-path = "serial2:1500000n8"; };
++	memory@0 { device_type = "memory"; reg = <0 0 0 0x20000000>; };
++
++	vcc_3v3: regulator-3v3 {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_3v3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++	vcc_1v8: regulator-1v8 {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_1v8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++	};
++};
++
++/* No DDR initialization or PMIC rail changes: the stock DDR loader owns both. */
++&emmc {
++	status = "okay";
++	bus-width = <8>;
++	cap-mmc-highspeed;
++	max-frequency = <52000000>;
++	non-removable;
++	disable-wp;
++	no-sd;
++	no-sdio;
++	pinctrl-names = "default";
++	pinctrl-0 = <&emmc_bus8 &emmc_clk &emmc_cmd>;
++};
++&uart2 { status = "okay"; pinctrl-0 = <&uart2m0_xfer>; };
++&i2c1 { status = "okay"; clock-frequency = <400000>; };
++&i2c2 { status = "okay"; clock-frequency = <100000>; };
++&gpio0 {
++	i2c-pdn {
++		gpio-hog;
++		gpios = <RK_PB0 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "i2c-pdn";
++	};
++};
++&saradc { status = "okay"; vref-supply = <&vcc_1v8>; };
++&pwm1 { status = "okay"; };
++&usb20_otg {
++	status = "okay";
++	dr_mode = "peripheral";
++	g-np-tx-fifo-size = <16>;
++	g-rx-fifo-size = <256>;
++	g-tx-fifo-size = <128 128 128 128 64 64>;
++};
++&u2phy { status = "okay"; };
++&u2phy_otg { status = "okay"; };
+diff --git a/arch/arm/mach-rockchip/bootrom.c b/arch/arm/mach-rockchip/bootrom.c
+--- a/arch/arm/mach-rockchip/bootrom.c
++++ b/arch/arm/mach-rockchip/bootrom.c
+@@ -71,7 +71,9 @@ int save_boot_params(void)
+ 
+ 	switch (ret) {
+ 	case 0:
+-		if (check_back_to_brom_dnl_flag())
++		/* USB Maskrom RAM execution must continue into SPL. */
++		if (readl(BROM_BOOTSOURCE_ID_ADDR) != BROM_BOOTSOURCE_USB &&
++		    check_back_to_brom_dnl_flag())
+ 			_back_to_bootrom(BROM_BOOT_ENTER_DNL);
+ 		/*
+ 		 * This is the initial pass through this function
+diff --git a/arch/arm/mach-rockchip/rk3308/Kconfig b/arch/arm/mach-rockchip/rk3308/Kconfig
+index 540ddc93..a5b5d79e 100644
+--- a/arch/arm/mach-rockchip/rk3308/Kconfig
++++ b/arch/arm/mach-rockchip/rk3308/Kconfig
+@@ -4,6 +4,11 @@ config TARGET_EVB_RK3308
+ 	bool "EVB_RK3308"
+ 	select BOARD_LATE_INIT
+ 
++config TARGET_E1_RK3308
++	bool "E1 Recorder (RK3308B)"
++	select BOARD_EARLY_INIT_F
++	select BOARD_LATE_INIT
++
+ config TARGET_ROC_RK3308_CC
+ 	bool "Firefly roc-rk3308-cc"
+ 	select BOARD_LATE_INIT
+@@ -18,6 +23,7 @@ config SYS_SOC
+ 	default "rk3308"
+ 
+ source "board/rockchip/evb_rk3308/Kconfig"
++source "board/e1/rk3308/Kconfig"
+ source "board/firefly/firefly-rk3308/Kconfig"
+ 
+ endif
+diff --git a/board/e1/rk3308/Kconfig b/board/e1/rk3308/Kconfig
+new file mode 100644
+index 00000000..aa11d80b
+--- /dev/null
++++ b/board/e1/rk3308/Kconfig
+@@ -0,0 +1,15 @@
++if TARGET_E1_RK3308
++
++config SYS_BOARD
++	default "rk3308"
++
++config SYS_VENDOR
++	default "e1"
++
++config SYS_CONFIG_NAME
++	default "e1_rk3308"
++
++config ROCKCHIP_BROM_HELPER
++	default y
++
++endif
+diff --git a/board/e1/rk3308/Makefile b/board/e1/rk3308/Makefile
+new file mode 100644
+index 00000000..902e0f9d
+--- /dev/null
++++ b/board/e1/rk3308/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0+
++obj-y += e1.o
+diff --git a/board/e1/rk3308/e1.c b/board/e1/rk3308/e1.c
+new file mode 100644
+index 00000000..00841483
+--- /dev/null
++++ b/board/e1/rk3308/e1.c
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include <init.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++
++int board_early_init_f(void)
++{
++	/* The RK3308 clock driver has no gate callback. Enable only GPIO clocks. */
++	writel((BIT(12) | BIT(15)) << 16, 0xff500318);
++	/* Latch LOW before enabling output; GPIO0_C0 must never pulse HIGH. */
++	writel(0x00030000, 0xff000010);
++	clrbits_le32(0xff220000, BIT(16));
++	setbits_le32(0xff220004, BIT(16));
++	/* Board I2C pull-up supply, GPIO0_B0; keep the trained PMIC rails intact. */
++	writel(0x00030000, 0xff000008);
++	setbits_le32(0xff220000, BIT(8));
++	setbits_le32(0xff220004, BIT(8));
++	/* eMMC user-area reads must work after USB Maskrom, not only IDB boot. */
++	writel((BIT(10) | BIT(11)) << 16, 0xff500320);
++	writel(BIT(9) << 16, 0xff500324);
++#ifndef CONFIG_XPL_BUILD
++	writel((BIT(14) | BIT(15)) << 16, 0xff500308); /* I2C1/2 functional */
++	writel((BIT(0) | BIT(1) | BIT(7)) << 16, 0xff500318); /* I2C/SARADC APB */
++	writel(BIT(6) << 16, 0xff50030c); /* SARADC functional */
++	writel(BIT(11) << 16, 0xff500324); /* USB OTG AHB */
++#endif
++	return 0;
++}
++
++#ifndef CONFIG_XPL_BUILD
++/* Do not let the generic EVB ADC policy turn Vol+ into Maskrom. */
++int rockchip_dnl_key_pressed(void)
++{
++	return 0;
++}
++#endif
+diff --git a/configs/e1-rk3308_defconfig b/configs/e1-rk3308_defconfig
+new file mode 100644
+index 00000000..da2e9616
+--- /dev/null
++++ b/configs/e1-rk3308_defconfig
+@@ -0,0 +1,95 @@
++CONFIG_ARM=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_SPL_SKIP_LOWLEVEL_INIT=y
++CONFIG_COUNTER_FREQUENCY=24000000
++CONFIG_ARCH_ROCKCHIP=y
++CONFIG_ROCKCHIP_RK3308=y
++CONFIG_TARGET_E1_RK3308=y
++CONFIG_TEXT_BASE=0x00600000
++CONFIG_DEFAULT_DEVICE_TREE="rk3308-e1"
++# CONFIG_OF_UPSTREAM is not set
++CONFIG_DEFAULT_FDT_FILE="rockchip/rk3308-e1.dtb"
++CONFIG_SYS_LOAD_ADDR=0x02000000
++CONFIG_DEBUG_UART_BASE=0xff0c0000
++CONFIG_DEBUG_UART_CLOCK=24000000
++# CONFIG_DEBUG_UART_BOARD_INIT is not set
++# CONFIG_DEBUG_UART is not set
++CONFIG_DEBUG_UART_SHIFT=2
++CONFIG_BAUDRATE=1500000
++CONFIG_SYS_NS16550_MEM32=y
++CONFIG_BOOTDELAY=0
++CONFIG_USE_BOOTCOMMAND=y
++CONFIG_BOOTCOMMAND="for script_slot in a b; do if part number mmc 0 boot_${script_slot} scriptpart; then if ext4load mmc 0:${scriptpart} ${scriptaddr} /boot.scr; then source ${scriptaddr}; fi; fi; done; rockusb 0 mmc 0"
++# CONFIG_DISPLAY_CPUINFO is not set
++CONFIG_FIT=y
++CONFIG_FIT_VERBOSE=y
++CONFIG_SPL_FIT=y
++CONFIG_SPL_LOAD_FIT=y
++CONFIG_SPL_FIT_SIGNATURE=y
++# CONFIG_SPL_FIT_IMAGE_TINY is not set
++CONFIG_SPL_ATF=y
++CONFIG_SPL_SHA256=y
++CONFIG_SPL_MAX_SIZE=0x3f000
++CONFIG_SPL_SYS_DCACHE_OFF=y
++# CONFIG_SPL_RAW_IMAGE_SUPPORT is not set
++CONFIG_SPL_OF_CONTROL=y
++CONFIG_SPL_PINCTRL=y
++CONFIG_SPL_PINCTRL_FULL=y
++CONFIG_SPL_MMC=y
++CONFIG_SPL_DM_MMC=y
++CONFIG_SPL_RAM=y
++CONFIG_SPL_LIBCOMMON_SUPPORT=y
++CONFIG_SPL_LIBGENERIC_SUPPORT=y
++CONFIG_OF_LIVE=y
++CONFIG_OF_LIBFDT=y
++CONFIG_OF_SPL_REMOVE_PROPS="interrupt-parent"
++CONFIG_ENV_IS_IN_MMC=y
++CONFIG_ENV_REDUNDANT=y
++CONFIG_ENV_OFFSET=0x900000
++CONFIG_ENV_OFFSET_REDUND=0x908000
++CONFIG_ENV_SIZE=0x8000
++CONFIG_ENV_MMC_DEVICE_INDEX=0
++CONFIG_ENV_MMC_EMMC_HW_PARTITION=0
++CONFIG_CMD_PART=y
++CONFIG_CMD_EXT4=y
++CONFIG_CMD_EXT4_WRITE=y
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_GPT=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_USB=y
++CONFIG_CMD_ROCKUSB=y
++CONFIG_CMD_SAVEENV=y
++CONFIG_CMD_HASH=y
++CONFIG_CMD_SETEXPR=y
++CONFIG_CMD_BMP=y
++CONFIG_CMD_BOOTI=y
++CONFIG_SYS_BOOTM_LEN=0x4000000
++CONFIG_CMD_FS_GENERIC=y
++CONFIG_CMD_FAT=y
++CONFIG_ADC=y
++CONFIG_ROCKCHIP_SARADC=y
++CONFIG_SYSCON=y
++CONFIG_CLK=y
++CONFIG_DM_RESET=y
++CONFIG_ROCKCHIP_GPIO=y
++CONFIG_GPIO_HOG=y
++CONFIG_SYS_I2C_ROCKCHIP=y
++CONFIG_MMC_DW=y
++CONFIG_MMC_DW_ROCKCHIP=y
++CONFIG_PINCTRL=y
++CONFIG_DM_REGULATOR_FIXED=y
++CONFIG_PWM_ROCKCHIP=y
++CONFIG_RAM=y
++CONFIG_PHY_ROCKCHIP_INNO_USB2=y
++CONFIG_SYSRESET=y
++CONFIG_SYSRESET_PSCI=y
++CONFIG_USB=y
++CONFIG_DM_USB_GADGET=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_DWC2_OTG=y
++CONFIG_USB_GADGET_DOWNLOAD=y
++CONFIG_USB_GADGET_PRODUCT_NUM=0x330d
++CONFIG_USB_FUNCTION_ROCKUSB=y
++# CONFIG_USB_FUNCTION_FASTBOOT is not set
++CONFIG_ERRNO_STR=y
++# CONFIG_TOOLS_MKEFICAPSULE is not set
+diff --git a/drivers/clk/rockchip/clk_rk3308.c b/drivers/clk/rockchip/clk_rk3308.c
+index 97043b86..08b10416 100644
+--- a/drivers/clk/rockchip/clk_rk3308.c
++++ b/drivers/clk/rockchip/clk_rk3308.c
+@@ -1016,6 +1016,10 @@ static ulong rk3308_clk_set_rate(struct clk *clk, ulong rate)
+ 
+ 	switch (clk->id) {
+ 	case PLL_DPLL:
++		/* Stock DDR V1.29 has trained RAM: never relock its PLL in SPL. */
++		if (IS_ENABLED(CONFIG_TARGET_E1_RK3308) &&
++		    IS_ENABLED(CONFIG_XPL_BUILD))
++			return -EPERM;
+ 		ret = rockchip_pll_set_rate(&rk3308_pll_clks[DPLL], priv->cru,
+ 					    DPLL, rate);
+ 		priv->dpll_hz = rockchip_pll_get_rate(&rk3308_pll_clks[DPLL],
+diff --git a/include/configs/e1_rk3308.h b/include/configs/e1_rk3308.h
+new file mode 100644
+index 00000000..6f7ec3f2
+--- /dev/null
++++ b/include/configs/e1_rk3308.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __CONFIG_E1_RK3308_H
++#define __CONFIG_E1_RK3308_H
++
++#include <configs/rk3308_common.h>
++
++/* The LCD is an asset display, never a scrolling boot-log console. */
++#define ROCKCHIP_DEVICE_SETTINGS "stdout=serial\0stderr=serial\0"
++
++#endif
+-- 
+2.56.1

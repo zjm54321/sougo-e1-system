@@ -1,0 +1,547 @@
+# video: rockchip: add RK3308 MCU LCD and E1 Loader UX
+
+diff --git a/arch/arm/dts/rk3308-e1.dts b/arch/arm/dts/rk3308-e1.dts
+index 3193c599..fd4cc726 100644
+--- a/arch/arm/dts/rk3308-e1.dts
++++ b/arch/arm/dts/rk3308-e1.dts
+@@ -13,6 +13,18 @@
+ 	};
+ 	chosen { stdout-path = "serial2:1500000n8"; };
+ 	memory@0 { device_type = "memory"; reg = <0 0 0 0x20000000>; };
++	lcd: lcd@ff2e0000 {
++		compatible = "e1,rk3308-mcu-lcd";
++		reg = <0 0xff2e0000 0 0x200>;
++		clocks = <&cru DCLK_VOP>;
++		clock-names = "dclk";
++		pinctrl-names = "default";
++		pinctrl-0 = <&e1_lcdc_8bit>;
++		reset-gpios = <&gpio0 RK_PC4 GPIO_ACTIVE_LOW>;
++		backlight-pwm = <&pwm1>;
++		/* Byte-for-byte approved working kernel panel sequence (MADCTL 0x48). */
++		panel-init-sequence = <0x10111 0x1f0 0x10001c3 0x1f0 0x1000196 0x12a 0x1000100 0x1000100 0x1000101 0x100013f 0x12b 0x1000100 0x1000100 0x1000101 0x100013f 0x1b6 0x100018a 0x1000107 0x100013b 0x1b5 0x1000120 0x1000120 0x1000100 0x1000120 0x1b1 0x10001a0 0x1000109 0x136 0x1000148 0x1b4 0x1000100 0x1c1 0x1000100 0x1c5 0x100012e 0x121 0x1e4 0x1000131 0x1e8 0x1000140 0x1000184 0x100011b 0x100011b 0x1000110 0x1000103 0x10001b8 0x1000133 0x1e0 0x10001f0 0x1000107 0x100010c 0x100010a 0x1000108 0x1000125 0x1000137 0x1000154 0x1000150 0x1000138 0x1000114 0x1000112 0x100012f 0x100013f 0x1e1 0x10001f0 0x1000107 0x100010c 0x100010b 0x1000109 0x1000125 0x1000136 0x1000143 0x100014e 0x1000108 0x1000112 0x1000116 0x100012f 0x100013f 0x1f0 0x100013c 0x1f0 0x1000169 0x13a 0x1000106 0x100129 0x12c>;
++	};
+ 
+ 	vcc_3v3: regulator-3v3 {
+ 		compatible = "regulator-fixed";
+@@ -65,3 +77,17 @@
+ };
+ &u2phy { status = "okay"; };
+ &u2phy_otg { status = "okay"; };
++
++&pinctrl {
++	lcdc-e1 {
++		e1_lcdc_8bit: lcdc-8bit {
++			rockchip,pins = <1 RK_PA0 1 &pcfg_pull_none_4ma>,
++				<1 RK_PA1 1 &pcfg_pull_none_4ma>, <1 RK_PA2 1 &pcfg_pull_none_4ma>,
++				<1 RK_PA3 1 &pcfg_pull_none_4ma>, <1 RK_PA4 1 &pcfg_pull_none_4ma>,
++				<1 RK_PA5 1 &pcfg_pull_none_4ma>, <1 RK_PA6 1 &pcfg_pull_none_4ma>,
++				<1 RK_PA7 1 &pcfg_pull_none_4ma>, <1 RK_PB0 1 &pcfg_pull_none_4ma>,
++				<1 RK_PB1 1 &pcfg_pull_none_4ma>, <1 RK_PB2 1 &pcfg_pull_none_4ma>,
++				<1 RK_PB3 1 &pcfg_pull_none_4ma>;
++		};
++	};
++};
+diff --git a/board/e1/rk3308/Makefile b/board/e1/rk3308/Makefile
+index 5c99f7f0..c674a8a5 100644
+--- a/board/e1/rk3308/Makefile
++++ b/board/e1/rk3308/Makefile
+@@ -2,4 +2,6 @@
+ obj-y += e1.o
+ ifdef CONFIG_XPL_BUILD
+ obj-y += spl.o
++else
++obj-y += resource.o
+ endif
+diff --git a/board/e1/rk3308/e1.c b/board/e1/rk3308/e1.c
+index 00841483..dad2adda 100644
+--- a/board/e1/rk3308/e1.c
++++ b/board/e1/rk3308/e1.c
+@@ -28,9 +28,32 @@ int board_early_init_f(void)
+ }
+ 
+ #ifndef CONFIG_XPL_BUILD
++#include <adc.h>
++#include <dm.h>
++#include <env.h>
++#include <e1_rk3308.h>
++
+ /* Do not let the generic EVB ADC policy turn Vol+ into Maskrom. */
+ int rockchip_dnl_key_pressed(void)
+ {
+ 	return 0;
+ }
++
++int rk_board_late_init(void)
++{
++	struct udevice *adc;
++	unsigned int raw;
++
++	if (e1_show_bmp("logo.bmp"))
++		printf("E1: boot BMP unavailable\n");
++	/* Userspace one-shot e1_mode=minimal is consumed in boot.cmd. */
++	if (!uclass_get_device(UCLASS_ADC, 0, &adc) &&
++	    !adc_channel_single_shot(adc->name, 1, &raw)) {
++		if (raw < 57) /* <100 mV, 10-bit SARADC with 1.8 V reference */
++			env_set("e1_mode", "minimal");
++		else if (raw >= 114 && raw <= 228) /* 200..400 mV: Vol- */
++			env_set("preboot", "setenv preboot; rockusb 0 mmc 0");
++	}
++	return 0;
++}
+ #endif
+diff --git a/board/e1/rk3308/resource.c b/board/e1/rk3308/resource.c
+new file mode 100644
+index 00000000..71b936aa
+--- /dev/null
++++ b/board/e1/rk3308/resource.c
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Small read-only RSCE reader for the existing approved board BMPs. */
++#include <blk.h>
++#include <bmp_layout.h>
++#include <dm.h>
++#include <malloc.h>
++#include <memalign.h>
++#include <mmc.h>
++#include <part.h>
++#include <e1_rk3308.h>
++#include <video.h>
++#include <asm/io.h>
++#include <asm/unaligned.h>
++
++int e1_show_bmp(const char *name)
++{
++	struct udevice *video;
++	struct mmc *mmc = find_mmc_device(0);
++	struct blk_desc *desc;
++	struct disk_partition part;
++	u8 *bmp;
++	ulong offset, count, bytes;
++	u32 entries, index, i;
++	int ret = -ENOENT;
++	ALLOC_CACHE_ALIGN_BUFFER(u8, block, 512);
++
++	if (!mmc || mmc_init(mmc))
++		return -ENODEV;
++	desc = mmc_get_blk_desc(mmc);
++	if (!desc || desc->blksz != 512 ||
++	    part_get_info_by_name(desc, "resource", &part) < 0 ||
++	    blk_dread(desc, part.start, 1, block) != 1)
++		return -ENOENT;
++	if (memcmp(block, "RSCE", 4) || get_unaligned_le16(block + 4) ||
++	    get_unaligned_le16(block + 6) || block[8] != 1 || block[10] != 1)
++		return -EINVAL;
++	index = block[9];
++	entries = get_unaligned_le32(block + 12);
++	if (!index || entries > part.size || index > part.size - entries)
++		return -EINVAL;
++	for (i = 0; i < entries; i++) {
++		if (blk_dread(desc, part.start + index + i, 1, block) != 1)
++			return -EIO;
++		if (memcmp(block, "ENTR", 4) || strnlen((char *)block + 4, 220) == 220)
++			return -EINVAL;
++		if (strcmp((char *)block + 4, name))
++			continue;
++		offset = get_unaligned_le32(block + 260);
++		bytes = get_unaligned_le32(block + 264);
++		count = DIV_ROUND_UP(bytes, 512);
++		if (bytes < sizeof(struct bmp_header) || bytes > 320 * 320 * 4 + 4096 ||
++		    offset < index + entries || offset > part.size || count > part.size - offset)
++			return -EINVAL;
++		bmp = memalign(ARCH_DMA_MINALIGN, count * 512);
++		if (!bmp)
++			return -ENOMEM;
++		if (blk_dread(desc, part.start + offset, count, bmp) != count) {
++			ret = -EIO;
++			goto out;
++		}
++		/* Only the approved full-screen uncompressed BMP contract is accepted. */
++		if (memcmp(bmp, "BM", 2) || get_unaligned_le32(bmp + 2) != bytes ||
++		    get_unaligned_le32(bmp + 18) != 320 ||
++		    get_unaligned_le32(bmp + 22) != 320 ||
++		    get_unaligned_le16(bmp + 28) != 24 ||
++		    get_unaligned_le32(bmp + 30) ||
++		    get_unaligned_le32(bmp + 10) > bytes ||
++		    bytes - get_unaligned_le32(bmp + 10) < 320 * 320 * 3) {
++			ret = -EINVAL;
++			goto out;
++		}
++		ret = uclass_get_device(UCLASS_VIDEO, 0, &video);
++		if (!ret)
++			ret = video_bmp_display(video, (ulong)bmp, 0, 0, false);
++		if (!ret)
++			ret = video_sync(video, true);
++		if (!ret)
++			ret = e1_lcd_backlight(true);
++out:
++		free(bmp);
++		return ret;
++	}
++	return ret;
++}
++
++void e1_loader_indicator(void)
++{
++	writel(0xc0000000, 0xff000000);
++	setbits_le32(0xff220000, BIT(7));
++	setbits_le32(0xff220004, BIT(7));
++	/* Missing/failed BMP must not prevent recovery through USB. */
++	if (e1_show_bmp("logo_loader.bmp"))
++		printf("E1: loader BMP unavailable\n");
++}
+diff --git a/cmd/rockusb.c b/cmd/rockusb.c
+index 48497aa8..50fac93b 100644
+--- a/cmd/rockusb.c
++++ b/cmd/rockusb.c
+@@ -8,6 +8,9 @@
+ #include <g_dnl.h>
+ #include <usb.h>
+ #include <asm/arch-rockchip/f_rockusb.h>
++#if IS_ENABLED(CONFIG_TARGET_E1_RK3308)
++#include <e1_rk3308.h>
++#endif
+ 
+ static int do_rockusb(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		      char *const argv[])
+@@ -33,6 +36,9 @@ static int do_rockusb(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	}
+ 	dev_index = simple_strtoul(devnum, NULL, 0);
+ 	rockusb_dev_init(devtype, dev_index);
++#if IS_ENABLED(CONFIG_TARGET_E1_RK3308)
++	e1_loader_indicator();
++#endif
+ 
+ 	ret = udc_device_get_by_index(controller_index, &udc);
+ 	if (ret) {
+diff --git a/configs/e1-rk3308_defconfig b/configs/e1-rk3308_defconfig
+index 85080a59..763f384a 100644
+--- a/configs/e1-rk3308_defconfig
++++ b/configs/e1-rk3308_defconfig
+@@ -66,6 +66,13 @@ CONFIG_CMD_SAVEENV=y
+ CONFIG_CMD_HASH=y
+ CONFIG_CMD_SETEXPR=y
+ CONFIG_CMD_BMP=y
++CONFIG_VIDEO=y
++CONFIG_VIDEO_RK3308_MCU=y
++CONFIG_VIDEO_BMP_RLE8=y
++CONFIG_BMP_24BPP=y
++# CONFIG_VIDEO_LOGO is not set
++# CONFIG_VIDEO_BMP_LOGO is not set
++CONFIG_USE_PREBOOT=y
+ CONFIG_CMD_BOOTI=y
+ CONFIG_SYS_BOOTM_LEN=0x4000000
+ CONFIG_CMD_FS_GENERIC=y
+diff --git a/drivers/clk/rockchip/clk_rk3308.c b/drivers/clk/rockchip/clk_rk3308.c
+index 08b10416..8864d474 100644
+--- a/drivers/clk/rockchip/clk_rk3308.c
++++ b/drivers/clk/rockchip/clk_rk3308.c
+@@ -571,7 +571,7 @@ static ulong rk3308_vop_get_clk(struct clk *clk)
+ 			parent = priv->vpll0_hz;
+ 			break;
+ 		case DCLK_VOP_PLL_SEL_VPLL1:
+-			parent = priv->vpll0_hz;
++			parent = priv->vpll1_hz;
+ 			break;
+ 		default:
+ 			printf("do not support this vop pll sel\n");
+diff --git a/drivers/video/rockchip/Kconfig b/drivers/video/rockchip/Kconfig
+index 41d249cb..80cf791f 100644
+--- a/drivers/video/rockchip/Kconfig
++++ b/drivers/video/rockchip/Kconfig
+@@ -20,6 +20,14 @@ menuconfig VIDEO_ROCKCHIP
+ 	  This driver supports the on-chip video output device, and targets the
+ 	  Rockchip RK3288 and RK3399.
+ 
++config VIDEO_RK3308_MCU
++	bool "RK3308 VOP-Lite MCU display"
++	depends on VIDEO && TARGET_E1_RK3308
++	select VIDEO_ROCKCHIP
++	select VIDEO_BPP32
++	help
++	  Native 320x320 ST7796S 8-bit MCU display and PWM1 backlight.
++
+ config VIDEO_ROCKCHIP_MAX_XRES
+ 	int "Maximum horizontal resolution (for memory allocation purposes)"
+ 	depends on VIDEO_ROCKCHIP
+diff --git a/drivers/video/rockchip/Makefile b/drivers/video/rockchip/Makefile
+index f55becee..f9fa597c 100644
+--- a/drivers/video/rockchip/Makefile
++++ b/drivers/video/rockchip/Makefile
+@@ -3,6 +3,8 @@
+ # (C) Copyright 2000-2007
+ # Wolfgang Denk, DENX Software Engineering, wd@denx.de.
+ 
++obj-$(CONFIG_VIDEO_RK3308_MCU) += rk3308_mcu_lcd.o
++
+ ifdef CONFIG_VIDEO_ROCKCHIP
+ obj-y += rk_vop.o
+ obj-$(CONFIG_ROCKCHIP_RK3288) += rk3288_vop.o
+diff --git a/drivers/video/rockchip/rk3308_mcu_lcd.c b/drivers/video/rockchip/rk3308_mcu_lcd.c
+new file mode 100644
+index 00000000..c0c0d341
+--- /dev/null
++++ b/drivers/video/rockchip/rk3308_mcu_lcd.c
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* RK3308 VOP-Lite + 8-bit MCU ST7796S. No vendor DRM framework required. */
++#include <clk.h>
++#include <cpu_func.h>
++#include <dm.h>
++#include <pwm.h>
++#include <e1_rk3308.h>
++#include <video.h>
++#include <asm/cache.h>
++#include <asm/gpio.h>
++#include <asm/io.h>
++#include <dm/pinctrl.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/sizes.h>
++
++#define CFG_DONE	0x000
++#define BG		0x008
++#define MCU		0x00c
++#define SYS1		0x014
++#define SYS2		0x018
++#define DSP0		0x020
++#define DSP2		0x028
++#define WIN_CTRL	0x050
++#define WIN_VIR		0x05c
++#define WIN_ADDR	0x060
++#define WIN_ACT		0x068
++#define WIN_DSP		0x06c
++#define WIN_START	0x070
++#define WIN_SCALE	0x074
++#define HTOTAL		0x100
++#define HACTIVE		0x104
++#define VTOTAL		0x108
++#define VACTIVE		0x10c
++#define BYPASS_PORT	0x18c
++#define MCU_RS		BIT(29)
++#define MCU_BYPASS	BIT(30)
++#define MCU_FRAME	BIT(28)
++#define MCU_TIMING	(BIT(31) | BIT(27) | BIT(26) | 9 | (1 << 6) | \
++			 (8 << 10) | (2 << 16) | (5 << 20))
++#define FB_SIZE		(320 * 320 * 4)
++
++struct rk3308_lcd {
++	void __iomem *regs;
++	struct gpio_desc reset;
++	struct udevice *pwm;
++	ulong dclk_rate;
++	bool ready;
++};
++
++static struct udevice *e1_lcd;
++
++static void lcd_write(struct rk3308_lcd *lcd, u32 reg, u32 value)
++{
++	writel(value, lcd->regs + reg);
++}
++
++static void lcd_byte(struct rk3308_lcd *lcd, bool data, u8 value)
++{
++	clrsetbits_le32(lcd->regs + MCU, MCU_RS, data ? MCU_RS : 0);
++	lcd_write(lcd, BYPASS_PORT, value);
++	/* MCU timings are peripheral clocks, not CPU cycles. */
++	udelay(2);
++}
++
++static void lcd_window(struct rk3308_lcd *lcd)
++{
++	int i;
++	static const u8 range[] = { 0, 0, 1, 0x3f };
++
++	setbits_le32(lcd->regs + MCU, MCU_BYPASS);
++	lcd_byte(lcd, false, 0x2a);
++	for (i = 0; i < ARRAY_SIZE(range); i++)
++		lcd_byte(lcd, true, range[i]);
++	lcd_byte(lcd, false, 0x2b);
++	for (i = 0; i < ARRAY_SIZE(range); i++)
++		lcd_byte(lcd, true, range[i]);
++	lcd_byte(lcd, false, 0x2c);
++	setbits_le32(lcd->regs + MCU, MCU_RS);
++	clrbits_le32(lcd->regs + MCU, MCU_BYPASS);
++}
++
++static int rk3308_lcd_sync(struct udevice *dev)
++{
++	struct rk3308_lcd *lcd = dev_get_priv(dev);
++	struct video_uc_plat *plat = dev_get_uclass_plat(dev);
++
++	if (!lcd->ready)
++		return 0;
++	/* video_sync() calls the driver before its generic cache flush. */
++	flush_dcache_range(plat->base, ALIGN(plat->base + FB_SIZE, ARCH_DMA_MINALIGN));
++	lcd_window(lcd);
++	lcd_write(lcd, CFG_DONE, 1);
++	setbits_le32(lcd->regs + MCU, MCU_FRAME);
++	/* One complete S888 frame, then hold at pixel (0,0), byte zero. */
++	mdelay(DIV_ROUND_UP(345ULL * 342 * 30 * 1000, lcd->dclk_rate) + 2);
++	clrbits_le32(lcd->regs + MCU, MCU_FRAME);
++	return 0;
++}
++
++int e1_lcd_backlight(bool on)
++{
++	struct rk3308_lcd *lcd;
++
++	if (!e1_lcd)
++		return -ENODEV;
++	lcd = dev_get_priv(e1_lcd);
++	return pwm_set_enable(lcd->pwm, 0, on);
++}
++
++static int lcd_panel_init(struct udevice *dev, struct rk3308_lcd *lcd)
++{
++	const u8 *seq;
++	int len, i, ret;
++
++	seq = dev_read_prop(dev, "panel-init-sequence", &len);
++	if (!seq || !len || len % 4)
++		return -EINVAL;
++	for (i = 0; i < len; i += 4)
++		if (seq[i] > 1 || seq[i + 2] != 1)
++			return -EINVAL;
++	ret = gpio_request_by_name(dev, "reset-gpios", 0, &lcd->reset, GPIOD_IS_OUT);
++	if (ret)
++		return ret;
++	mdelay(5);
++	dm_gpio_set_value(&lcd->reset, 1);
++	mdelay(10);
++	dm_gpio_set_value(&lcd->reset, 0);
++	mdelay(10);
++	setbits_le32(lcd->regs + MCU, MCU_BYPASS);
++	for (i = 0; i < len; i += 4) {
++		lcd_byte(lcd, seq[i], seq[i + 3]);
++		if (seq[i + 1])
++			mdelay(seq[i + 1]);
++	}
++	clrbits_le32(lcd->regs + MCU, MCU_BYPASS);
++	mdelay(100);
++	return 0;
++}
++
++static int rk3308_lcd_probe(struct udevice *dev)
++{
++	struct video_uc_plat *plat = dev_get_uclass_plat(dev);
++	struct video_priv *video = dev_get_uclass_priv(dev);
++	struct rk3308_lcd *lcd = dev_get_priv(dev);
++	struct clk dclk;
++	u32 phandle;
++	int ret;
++
++	lcd->regs = dev_read_addr_ptr(dev);
++	if (!lcd->regs)
++		return -EINVAL;
++	ret = pinctrl_select_state(dev, "default");
++	if (ret)
++		return ret;
++	ret = clk_get_by_name(dev, "dclk", &dclk);
++	if (ret)
++		return ret;
++	lcd->dclk_rate = clk_set_rate(&dclk, 70794000);
++	if (IS_ERR_VALUE(lcd->dclk_rate) || !lcd->dclk_rate)
++		return -EINVAL;
++	/* Mainline RK3308 clk ops set rates but have no gate-enable callback. */
++	writel((BIT(6) | BIT(7) | BIT(8)) << 16, 0xff500304);
++	writel((BIT(3) | BIT(8)) << 16, 0xff500314);
++	writel(BIT(1) << 16, 0xff50030c); /* SCLK_PWM0 (PWM1 is channel 1) */
++	writel(BIT(3) << 16, 0xff500318); /* PCLK_PWM0 */
++	/* Reset only the VOP A/H/D domains; never a DDR or bus domain. */
++	writel(0x01c001c0, 0xff500408);
++	udelay(10);
++	writel(0x01c00000, 0xff500408);
++	ret = dev_read_u32(dev, "backlight-pwm", &phandle);
++	if (ret)
++		return ret;
++	ret = uclass_get_device_by_ofnode(UCLASS_PWM,
++					ofnode_get_by_phandle(phandle), &lcd->pwm);
++	if (ret)
++		return ret;
++	ret = pwm_set_config(lcd->pwm, 0, 25000, 25000);
++	if (ret)
++		return ret;
++	pwm_set_enable(lcd->pwm, 0, false);
++
++	lcd_write(lcd, SYS1, (30 << 16) | BIT(12));
++	lcd_write(lcd, SYS2, BIT(13));
++	lcd_write(lcd, DSP0, BIT(0)); /* RGB enable, negative HS/VS/DE */
++	lcd_write(lcd, DSP2, 8 << 16); /* S888, no channel swap, no dithering */
++	lcd_write(lcd, BG, 0);
++	lcd_write(lcd, MCU, MCU_TIMING | MCU_RS);
++	lcd_write(lcd, HTOTAL, (345 << 16) | 10);
++	lcd_write(lcd, HACTIVE, (20 << 16) | 340);
++	lcd_write(lcd, VTOTAL, (342 << 16) | 7);
++	lcd_write(lcd, VACTIVE, (17 << 16) | 337);
++	lcd_write(lcd, WIN_CTRL, BIT(0)); /* XRGB8888, no RB swap */
++	lcd_write(lcd, WIN_VIR, 320); /* stride in 32-bit words */
++	lcd_write(lcd, WIN_ADDR, plat->base);
++	lcd_write(lcd, WIN_ACT, (319 << 16) | 319);
++	lcd_write(lcd, WIN_DSP, (319 << 16) | 319);
++	lcd_write(lcd, WIN_START, (17 << 16) | 20); /* viewport (0,0) */
++	lcd_write(lcd, WIN_SCALE, 0x10001000); /* 1:1, no scaling */
++	lcd_write(lcd, 0x080, 0); /* no blending */
++	lcd_write(lcd, 0x090, 0); /* disable unused window */
++	lcd_write(lcd, 0x160, 0); /* disable BCSH */
++	lcd_write(lcd, CFG_DONE, 1);
++	ret = lcd_panel_init(dev, lcd);
++	if (ret)
++		return ret;
++	video->xsize = 320;
++	video->ysize = 320;
++	video->bpix = VIDEO_BPP32;
++	video->format = VIDEO_X8R8G8B8;
++	video->white_on_black = true;
++	lcd->ready = true;
++	e1_lcd = dev;
++	return 0;
++}
++
++static int rk3308_lcd_bind(struct udevice *dev)
++{
++	struct video_uc_plat *plat = dev_get_uclass_plat(dev);
++
++	plat->size = FB_SIZE;
++	plat->align = SZ_4K;
++	return 0;
++}
++
++static const struct udevice_id rk3308_lcd_ids[] = {
++	{ .compatible = "e1,rk3308-mcu-lcd" },
++	{ }
++};
++
++static const struct video_ops rk3308_lcd_ops = {
++	.video_sync = rk3308_lcd_sync,
++};
++
++U_BOOT_DRIVER(rk3308_mcu_lcd) = {
++	.name = "rk3308_mcu_lcd",
++	.id = UCLASS_VIDEO,
++	.of_match = rk3308_lcd_ids,
++	.bind = rk3308_lcd_bind,
++	.probe = rk3308_lcd_probe,
++	.ops = &rk3308_lcd_ops,
++	.priv_auto = sizeof(struct rk3308_lcd),
++};
+diff --git a/include/e1_rk3308.h b/include/e1_rk3308.h
+new file mode 100644
+index 00000000..72ebee03
+--- /dev/null
++++ b/include/e1_rk3308.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __E1_RK3308_H
++#define __E1_RK3308_H
++#include <linux/types.h>
++
++struct udevice;
++
++int e1_show_bmp(const char *name);
++int e1_lcd_backlight(bool on);
++void e1_loader_indicator(void);
++
++#endif
+-- 
+2.56.1

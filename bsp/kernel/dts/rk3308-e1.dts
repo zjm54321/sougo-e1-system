@@ -5,8 +5,8 @@
 
 /* Board wiring and panel bytes from stock and working LVGL 2.0 trees. */
 / {
-	model = "Sogou E1 (RK3308B)";
-	compatible = "sogou,e1-rk3308b", "rockchip,rk3308";
+	model = "E1 Recorder (RK3308B)";
+	compatible = "e1,rk3308b", "rockchip,rk3308";
 
 	chosen {
 		bootargs = "earlycon=uart8250,mmio32,0xff0c0000 console=ttyFIQ0 vt.global_cursor_default=0 snd_aloop.index=7";
@@ -168,7 +168,7 @@
 	/* The reference trees omit the AC107 CPU DAI. See bsp/kernel/dts/README.md. */
 	ac107-sound {
 		compatible = "simple-audio-card";
-		simple-audio-card,name = "sogou-e1-ac107";
+		simple-audio-card,name = "e1-ac107";
 		simple-audio-card,format = "i2s";
 		simple-audio-card,mclk-fs = <256>;
 		simple-audio-card,bitclock-master = <&ac107_cpu>;
@@ -464,8 +464,8 @@
 	rockchip,hw-tshut-mode = <0>;
 	rockchip,hw-tshut-polarity = <1>;
 };
-/* No software-armed watchdog on a board that must stay off on battery. */
-&wdt { status = "disabled"; };
+/* Armed immediately before Linux; resident power management owns keepalive. */
+&wdt { status = "okay"; timeout-sec = <60>; };
 &emmc {
 	status = "okay";
 	bus-width = <8>;

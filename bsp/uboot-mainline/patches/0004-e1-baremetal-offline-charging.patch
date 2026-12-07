@@ -1,0 +1,381 @@
+# power: e1: bare-metal offline charging with smooth UX
+
+diff --git a/board/e1/rk3308/Makefile b/board/e1/rk3308/Makefile
+index c674a8a5..92be52d0 100644
+--- a/board/e1/rk3308/Makefile
++++ b/board/e1/rk3308/Makefile
+@@ -3,5 +3,5 @@ obj-y += e1.o
+ ifdef CONFIG_XPL_BUILD
+ obj-y += spl.o
+ else
+-obj-y += resource.o
++obj-y += resource.o charge.o
+ endif
+diff --git a/board/e1/rk3308/charge.c b/board/e1/rk3308/charge.c
+new file mode 100644
+index 00000000..a5c4c45b
+--- /dev/null
++++ b/board/e1/rk3308/charge.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Bare-metal RK816 charging; no second kernel, task scheduler or PMIC IRQ ISR. */
++#include <dm.h>
++#include <i2c.h>
++#include <e1_rk3308.h>
++#include <time.h>
++#include <video.h>
++#include <video_console.h>
++#include <asm/io.h>
++#include <asm/unaligned.h>
++#include <linux/delay.h>
++
++#define ON_SOURCE	0xae
++#define DATA18		0xf2
++#define SUP_STS		0xa0
++#define KEY_STS		0x49
++#define DEV_CTRL	0x4b
++#define GICD		0xff581000
++#define GICC		0xff582000
++
++static int update(struct udevice *chip, u8 reg, u8 mask, u8 value)
++{
++	int old = dm_i2c_reg_read(chip, reg);
++
++	return old < 0 ? old : dm_i2c_reg_write(chip, reg, (old & ~mask) | value);
++}
++
++static int read_be(struct udevice *chip, u8 reg, int count, u32 *value)
++{
++	u8 data[4];
++	int i, ret = dm_i2c_read(chip, reg, data, count);
++
++	if (ret)
++		return ret;
++	*value = 0;
++	for (i = 0; i < count; i++)
++		*value = (*value << 8) | data[i];
++	return 0;
++}
++
++static int gauge(struct udevice *pmic, int *soc, int *ma, int *mv)
++{
++	u32 gas, fcc, current, voltage, cal0, cal1;
++	int ret, adc;
++
++	ret = read_be(pmic, 0xb8, 4, &gas);
++	ret |= read_be(pmic, 0xe6, 4, &fcc);
++	ret |= read_be(pmic, 0xbc, 2, &current);
++	ret |= read_be(pmic, 0xc4, 2, &voltage);
++	ret |= read_be(pmic, 0xd5, 2, &cal0);
++	ret |= read_be(pmic, 0xd7, 2, &cal1);
++	if (ret || cal1 <= cal0)
++		return ret ? ret : -EINVAL;
++	/* E1's 10 mOhm shunt: twice the RK816's nominal 20 mOhm scale. */
++	if (fcc < 1000 || fcc > 2310)
++		fcc = 2100; /* Board design capacity, same as the Linux gauge DT. */
++	*soc = clamp_t(int, (s64)(s32)gas * 200 / (2390 * fcc), 0, 100);
++	adc = current & 0xfff;
++	if (adc & 0x800)
++		adc -= 4096;
++	*ma = adc * 3012 / 1000;
++	*mv = (4200 + ((int)voltage - (int)cal1) * 1200 /
++	       (int)(cal1 - cal0)) * 1100 / 1000;
++	return 0;
++}
++
++static int aw_config(struct udevice *aw, int soc, int ma, bool full, bool fault)
++{
++	int i, ret, rgb[3];
++	u8 rise, fall, cfg = full || fault ? 0x01 : 0x11;
++
++	/* AW2015 ID 0x09 uses the AW2013 map, not the ID 0x31 map. */
++	rgb[0] = soc <= 50 ? 120 : 120 * (100 - soc) / 50;
++	rgb[1] = soc <= 50 ? 39 * soc / 50 : 39 + 17 * (soc - 50) / 50;
++	rgb[2] = soc <= 50 ? 0 : 14 * (soc - 50) / 50;
++	if (full) {
++		rgb[0] = 0;
++		rgb[1] = 56;
++		rgb[2] = 14;
++	}
++	if (fault) {
++		rgb[0] = 120;
++		rgb[1] = rgb[2] = 0;
++	}
++	/* 130 ms power-of-two timing quantum: ~1.3 / 2.34 / 3.9 seconds. */
++	rise = ma >= 700 ? 0x20 : ma >= 300 ? 0x30 : 0x32;
++	fall = ma >= 700 ? 0x20 : ma >= 300 ? 0x30 : 0x41;
++	ret = dm_i2c_reg_write(aw, 0x30, 0);
++	for (i = 0; i < 3 && !ret; i++) {
++		ret = dm_i2c_reg_write(aw, 0x31 + i, cfg);
++		ret |= dm_i2c_reg_write(aw, 0x34 + i, rgb[i]);
++		ret |= dm_i2c_reg_write(aw, 0x37 + i * 3, rise);
++		ret |= dm_i2c_reg_write(aw, 0x38 + i * 3, fall);
++		ret |= dm_i2c_reg_write(aw, 0x39 + i * 3, 0);
++	}
++	if (!ret)
++		ret = dm_i2c_reg_write(aw, 0x30, fault ? 1 : 7);
++	return ret;
++}
++
++static void charge_screen(int soc, bool fault)
++{
++	struct udevice *vc, *video;
++	char text[8], name[24];
++
++	snprintf(name, sizeof(name), "battery_%d.bmp", soc / 20);
++	if (e1_show_bmp(fault ? "battery_fail.bmp" : name))
++		printf("E1: charging BMP unavailable\n");
++	if (!uclass_get_device(UCLASS_VIDEO_CONSOLE, 0, &vc)) {
++		snprintf(text, sizeof(text), "%3d%%", soc);
++		vidconsole_position_cursor(vc, 17, 17);
++		vidconsole_put_string(vc, text);
++		if (!uclass_get_device(UCLASS_VIDEO, 0, &video))
++			video_sync(video, true);
++	}
++}
++
++struct idle_state {
++	u32 dist, cpu, pmr, enabled;
++	u8 priority;
++	u64 ctl, compare;
++};
++
++static void idle_begin(struct idle_state *old)
++{
++	/* IRQ stays masked. A pending physical-timer PPI still wakes WFI. */
++	old->dist = readl(GICD);
++	old->cpu = readl(GICC);
++	old->pmr = readl(GICC + 4);
++	old->enabled = readl(GICD + 0x100) & BIT(30);
++	old->priority = readb(GICD + 0x400 + 30);
++	asm volatile("mrs %0, cntp_ctl_el0" : "=r"(old->ctl));
++	asm volatile("mrs %0, cntp_cval_el0" : "=r"(old->compare));
++	writeb(0x80, GICD + 0x400 + 30);
++	writel(BIT(30), GICD + 0x100);
++	writel(0xff, GICC + 4);
++	writel(old->dist | 1, GICD);
++	writel(old->cpu | 1, GICC);
++}
++
++static void idle_tick(void)
++{
++	u64 ticks = 480000, enable = 1, disable = 0; /* 20 ms at 24 MHz */
++
++	asm volatile("msr cntp_tval_el0, %0\nmsr cntp_ctl_el0, %1\n"
++		     "isb\ndsb sy\nwfi\nmsr cntp_ctl_el0, %2\nisb"
++		     : : "r"(ticks), "r"(enable), "r"(disable) : "memory");
++}
++
++static void idle_end(const struct idle_state *old)
++{
++	asm volatile("msr cntp_cval_el0, %0\nmsr cntp_ctl_el0, %1\nisb"
++		     : : "r"(old->compare), "r"(old->ctl) : "memory");
++	if (!old->enabled)
++		writel(BIT(30), GICD + 0x180);
++	writeb(old->priority, GICD + 0x400 + 30);
++	writel(old->pmr, GICC + 4);
++	writel(old->cpu, GICC);
++	writel(old->dist, GICD);
++}
++
++int e1_offline_charge(void)
++{
++	struct udevice *pmic, *aw = NULL;
++	struct idle_state idle;
++	ulong screen_time, pressed = 0, sample = 0, stalled = 0, blink_start;
++	int ret, on, marker, sts, key, soc = 0, ma = 0, mv = 0;
++	int last_soc = -1, last_band = -1, last_mode = -1, blink = -1;
++	bool down = false, screen = true, full, fault = false;
++
++	ret = i2c_get_chip_for_busnum(1, 0x1a, 1, &pmic);
++	if (ret)
++		return ret;
++	marker = dm_i2c_reg_read(pmic, DATA18);
++	if (marker < 0)
++		return marker;
++	ret = dm_i2c_reg_write(pmic, DATA18, 0); /* Consume even on normal boot. */
++	if (ret)
++		return ret;
++	on = dm_i2c_reg_read(pmic, ON_SOURCE);
++	sts = dm_i2c_reg_read(pmic, SUP_STS);
++	if (on < 0 || sts < 0)
++		return -EIO;
++	if (!(on & BIT(7)) || marker != 0x5a || !(sts & (BIT(1) | BIT(6))))
++		return 0;
++	/* Safe 4.20 V CV; 10 mOhm minimum CHRG_CUR_SEL is 2 A, so clamp
++	 * the USB input to 450 mA. The hardware input limit bounds actual charge. */
++	ret = update(pmic, 0xa1, 0x0f, 0);
++	ret |= update(pmic, 0xa3, 0xff, 0xb0);
++	ret |= update(pmic, 0xa4, 0xc0, 0); /* 200 mA termination on 10 mOhm */
++	ret |= update(pmic, 0xa5, BIT(5) | BIT(2), BIT(5) | BIT(2));
++	ret |= update(pmic, 0xac, BIT(7), BIT(7));
++	ret |= dm_i2c_reg_write(pmic, KEY_STS, BIT(5) | BIT(6));
++	if (ret)
++		return ret;
++	if (!i2c_get_chip_for_busnum(2, 0x45, 1, &aw)) {
++		if (dm_i2c_reg_read(aw, 0) != 0x09 ||
++		    dm_i2c_reg_write(aw, 0, 0x55)) {
++			aw = NULL;
++		} else {
++			mdelay(1);
++			if (dm_i2c_reg_write(aw, 1, 1))
++				aw = NULL;
++		}
++	}
++	printf("E1: offline charging (CV 4200 mV, USB 450 mA)\n");
++	screen_time = blink_start = get_timer(0);
++	idle_begin(&idle);
++	for (;;) {
++		sts = dm_i2c_reg_read(pmic, SUP_STS);
++		if (sts >= 0 && !(sts & (BIT(1) | BIT(6)))) {
++			if (aw)
++				dm_i2c_reg_write(aw, 1, 0);
++			/* Turn the PWM off without delaying the PMIC poweroff command. */
++			ret = update(pmic, DEV_CTRL, BIT(0), BIT(0));
++			if (ret)
++				printf("E1: DEV_OFF failed (%d), retrying\n", ret);
++			else
++				for (;;)
++					idle_tick();
++		}
++		key = dm_i2c_reg_read(pmic, KEY_STS);
++		if (key >= 0) {
++			if ((key & BIT(5)) && !down) {
++				down = true;
++				pressed = get_timer(0);
++				screen_time = pressed;
++				screen = true;
++				last_soc = -1;
++				sample = 0;
++			}
++			if (key & BIT(6))
++				down = false;
++			if (key & (BIT(5) | BIT(6)))
++				dm_i2c_reg_write(pmic, KEY_STS, key & (BIT(5) | BIT(6)));
++		}
++		if (down && get_timer(pressed) >= 1200) {
++			if (aw)
++				dm_i2c_reg_write(aw, 1, 0);
++			idle_end(&idle);
++			return 0;
++		}
++		if (!sample || get_timer(sample) >= 1000) {
++			int mode, band;
++
++			sample = get_timer(0);
++			ret = gauge(pmic, &soc, &ma, &mv);
++			full = sts >= 0 && ((sts & 0x70) == 0x40 ||
++				(mv >= 4190 && ma <= 200 &&
++				 ((sts & 0x70) == 0x30 || !(sts & 0x70))));
++			if (ma > 0 || full)
++				stalled = 0;
++			else if (!stalled)
++				stalled = sample;
++			fault = ret || sts < 0 || mv < 1000 ||
++				(sts & 0x70) >= 0x50 || (!full && !(sts & 0x70)) ||
++				(stalled && get_timer(stalled) >= 10000);
++			mode = fault ? 2 : full ? 1 : 0;
++			band = ma >= 700 ? 2 : ma >= 300 ? 1 : 0;
++			if (aw && (soc != last_soc || mode != last_mode || band != last_band)) {
++				aw_config(aw, soc, ma, full, fault);
++				blink = -1;
++				blink_start = sample;
++			}
++			if (screen && (soc != last_soc || mode != last_mode))
++				charge_screen(soc, fault);
++			last_soc = soc;
++			last_mode = mode;
++			last_band = band;
++		}
++		if (aw && fault) {
++			ulong phase = get_timer(blink_start) % 1060;
++			int value = phase < 120 || (phase >= 240 && phase < 360);
++
++			if (value != blink) {
++				dm_i2c_reg_write(aw, 0x34, value ? 120 : 0);
++				blink = value;
++			}
++		}
++		if (screen && get_timer(screen_time) >= 10000) {
++			e1_lcd_backlight(false);
++			screen = false;
++		}
++		idle_tick();
++	}
++}
+diff --git a/board/e1/rk3308/e1.c b/board/e1/rk3308/e1.c
+index dad2adda..772239ca 100644
+--- a/board/e1/rk3308/e1.c
++++ b/board/e1/rk3308/e1.c
+@@ -43,7 +43,11 @@ int rk_board_late_init(void)
+ {
+ 	struct udevice *adc;
+ 	unsigned int raw;
++	int ret;
+ 
++	ret = e1_offline_charge();
++	if (ret)
++		return ret;
+ 	if (e1_show_bmp("logo.bmp"))
+ 		printf("E1: boot BMP unavailable\n");
+ 	/* Userspace one-shot e1_mode=minimal is consumed in boot.cmd. */
+diff --git a/drivers/video/rockchip/rk3308_mcu_lcd.c b/drivers/video/rockchip/rk3308_mcu_lcd.c
+index c0c0d341..bcfa8e69 100644
+--- a/drivers/video/rockchip/rk3308_mcu_lcd.c
++++ b/drivers/video/rockchip/rk3308_mcu_lcd.c
+@@ -46,6 +46,7 @@ struct rk3308_lcd {
+ 	struct udevice *pwm;
+ 	ulong dclk_rate;
+ 	bool ready;
++	u8 brightness;
+ };
+ 
+ static struct udevice *e1_lcd;
+@@ -101,11 +102,33 @@ static int rk3308_lcd_sync(struct udevice *dev)
+ int e1_lcd_backlight(bool on)
+ {
+ 	struct rk3308_lcd *lcd;
++	int level, target = on ? 24 : 0, ret;
++	u32 duty;
+ 
+ 	if (!e1_lcd)
+ 		return -ENODEV;
+ 	lcd = dev_get_priv(e1_lcd);
+-	return pwm_set_enable(lcd->pwm, 0, on);
++	if (lcd->brightness == target)
++		return 0;
++	if (!lcd->brightness) {
++		ret = pwm_set_config(lcd->pwm, 0, 25000, 0);
++		if (ret)
++			return ret;
++		ret = pwm_set_enable(lcd->pwm, 0, true);
++		if (ret)
++			return ret;
++	}
++	/* Smoothstep easing: 24 x 12 ms, symmetric fade-in and fade-out. */
++	while (lcd->brightness != target) {
++		level = lcd->brightness + (on ? 1 : -1);
++		duty = 25000 * level * level * (72 - 2 * level) / (24 * 24 * 24);
++		ret = pwm_set_config(lcd->pwm, 0, 25000, duty);
++		if (ret)
++			return ret;
++		lcd->brightness = level;
++		mdelay(12);
++	}
++	return on ? 0 : pwm_set_enable(lcd->pwm, 0, false);
+ }
+ 
+ static int lcd_panel_init(struct udevice *dev, struct rk3308_lcd *lcd)
+diff --git a/include/e1_rk3308.h b/include/e1_rk3308.h
+index 72ebee03..09051120 100644
+--- a/include/e1_rk3308.h
++++ b/include/e1_rk3308.h
+@@ -8,5 +8,6 @@ struct udevice;
+ int e1_show_bmp(const char *name);
+ int e1_lcd_backlight(bool on);
+ void e1_loader_indicator(void);
++int e1_offline_charge(void);
+ 
+ #endif
+-- 
+2.56.1

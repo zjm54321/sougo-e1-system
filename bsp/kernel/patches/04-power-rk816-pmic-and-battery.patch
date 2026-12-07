@@ -1,3 +1,129 @@
+--- a/drivers/mfd/rk808.c
++++ b/drivers/mfd/rk808.c
+@@ -1058,27 +1058,59 @@
+ 		;
+ }
+ 
+-static int rk816_shutdown(struct rk808 *rk808)
+-{
+-	int ret = 0;
+-
+-	/* close rtc int when power off */
+-	regmap_update_bits(rk808->regmap,
+-			   RK817_INT_STS_MSK_REG0,
+-			   (0x3 << 5), (0x3 << 5));
+-	regmap_update_bits(rk808->regmap,
+-			   RK817_RTC_INT_REG,
+-			   (0x3 << 2), (0x0 << 2));
+-
+-	if (system_state != SYSTEM_POWER_OFF)
+-		return ret;
+-
+-	ret = regmap_update_bits(rk808->regmap, RK816_DEV_CTRL_REG,
+-				 DEV_OFF, DEV_OFF);
++struct rk816_poweroff {
++	struct rk808 *rk808;
++	struct notifier_block reboot;
++};
++
++static int rk816_reboot_notify(struct notifier_block *nb,
++			      unsigned long action, void *unused)
++{
++	struct rk816_poweroff *poweroff = container_of(nb, struct rk816_poweroff, reboot);
++	int ret;
++
++	if (action != SYS_RESTART)
++		return NOTIFY_DONE;
++	/* Blocking notifier: I2C is still sleepable before device/syscore shutdown.
++	 * DATA18 (0xf2) is free; DATA16/17 hold the fuel gauge's CALC_REST. */
++	ret = regmap_write(poweroff->rk808->regmap, RK816_DATA18_REG, 0);
+ 	if (ret)
+-		dev_err(&rk808->i2c->dev, "Failed to shutdown device!\n");
+-	while (1)
+-		;
++		dev_warn(&poweroff->rk808->i2c->dev, "Failed to clear poweroff marker: %d\n", ret);
++	return NOTIFY_DONE;
++}
++
++static int rk816_power_off_prepare(struct sys_off_data *data)
++{
++	struct rk808 *rk808 = data->cb_data;
++	unsigned int rtc_irqs = RK816_IRQ_RTC_ALARM_MSK | RK816_IRQ_RTC_PERIOD_MSK;
++	struct device *dev = &rk808->i2c->dev;
++	int ret;
++
++	/* RK816 uses the RK808 RTC registers and IRQ bank 2 for RTC events. */
++	ret = regmap_update_bits(rk808->regmap, RK808_RTC_INT_REG,
++				 BIT(3) | BIT(2), 0);
++	if (ret)
++		dev_warn(dev, "Failed to disable RTC interrupts: %d\n", ret);
++	ret = regmap_update_bits(rk808->regmap, RK816_INT_STS_MSK_REG2,
++				 rtc_irqs, rtc_irqs);
++	if (ret)
++		dev_warn(dev, "Failed to mask RTC interrupts: %d\n", ret);
++	ret = regmap_write(rk808->regmap, RK816_INT_STS_REG2, rtc_irqs);
++	if (ret)
++		dev_warn(dev, "Failed to acknowledge RTC interrupts: %d\n", ret);
++
++	/* Unlike GRF_OS_REG0, battery-backed DATA18 survives SoC DEV_OFF/POR. */
++	ret = regmap_write(rk808->regmap, RK816_DATA18_REG, 0x5a);
++	if (ret)
++		dev_warn(dev, "Failed to mark clean poweroff: %d\n", ret);
++
++	/* Use sleepable I2C before syscore shutdown. Leave key/USB wake intact. */
++	ret = regmap_write_bits(rk808->regmap, RK816_DEV_CTRL_REG,
++				DEV_OFF, DEV_OFF);
++	if (ret)
++		dev_err(dev, "Failed to power off RK816: %d\n", ret);
++
++	return NOTIFY_DONE;
+ }
+ 
+ static int rk817_shutdown(struct rk808 *rk808)
+@@ -1151,8 +1183,6 @@
+ 	case RK809_ID:
+ 	case RK817_ID:
+ 		return rk817_shutdown;
+-	case RK816_ID:
+-		return rk816_shutdown;
+ 	case RK818_ID:
+ 		return rk818_shutdown;
+ 	default:
+@@ -1247,6 +1277,10 @@
+ 			pr_warn("RK808: Invalid PMIC entry\n");
+ 			continue;
+ 		}
++
++		/* RK816 is powered off on the blocking power-off prepare chain. */
++		if (entry->rk808->variant == RK816_ID)
++			continue;
+ 
+ 		if (system_state == SYSTEM_RESTART) {
+ 			ret = rk8xx_apply_reg_reset_config(entry->rk808);
+@@ -1779,6 +1813,23 @@
+ 						    rk805_device_shutdown_prepare,
+ 						    rk808);
+ 		break;
++	case RK816_ID: {
++		struct rk816_poweroff *poweroff = devm_kzalloc(dev, sizeof(*poweroff), GFP_KERNEL);
++
++		if (!poweroff)
++			return -ENOMEM;
++		poweroff->rk808 = rk808;
++		poweroff->reboot.notifier_call = rk816_reboot_notify;
++		ret = devm_register_reboot_notifier(dev, &poweroff->reboot);
++		if (ret)
++			return ret;
++		ret = devm_register_sys_off_handler(dev,
++						    SYS_OFF_MODE_POWER_OFF_PREPARE,
++						    SYS_OFF_PRIO_DEFAULT,
++						    rk816_power_off_prepare,
++						    rk808);
++		break;
++	}
+ 	case RK809_ID:
+ 	case RK817_ID:
+ 		ret = rk817_configure_shutdown_voltage_threshold(rk808);
 --- a/drivers/power/supply/rk816_battery.c
 +++ b/drivers/power/supply/rk816_battery.c
 @@ -25,12 +25,14 @@

@@ -1,0 +1,87 @@
+# board: load approved BMP assets from A/B boot filesystems
+
+diff --git a/board/e1/rk3308/resource.c b/board/e1/rk3308/resource.c
+index c5f350e..f35a356 100644
+--- a/board/e1/rk3308/resource.c
++++ b/board/e1/rk3308/resource.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0+
+-/* Small read-only RSCE reader for the existing approved board BMPs. */
++/* Approved BMPs live alongside the OS payload in the A/B boot filesystems. */
+ #include <blk.h>
+ #include <bmp_layout.h>
+ #include <dm.h>
++#include <fs.h>
+ #include <malloc.h>
+ #include <memalign.h>
+ #include <mmc.h>
+@@ -18,47 +19,31 @@ int e1_show_bmp(const char *name)
+ 	struct mmc *mmc = find_mmc_device(0);
+ 	struct blk_desc *desc;
+ 	struct disk_partition part;
++	const char *slots[] = { "boot_a", "boot_b" };
++	loff_t bytes, actual;
+ 	u8 *bmp;
+-	ulong offset, count, bytes;
+-	u32 entries, index, i;
+-	int ret = -ENOENT;
+-	ALLOC_CACHE_ALIGN_BUFFER(u8, block, 512);
++	int slot, index, ret = -ENOENT;
+ 
+ 	if (!mmc || mmc_init(mmc))
+ 		return -ENODEV;
+ 	desc = mmc_get_blk_desc(mmc);
+-	if (!desc || desc->blksz != 512 ||
+-	    part_get_info_by_name(desc, "resource", &part) < 0 ||
+-	    blk_dread(desc, part.start, 1, block) != 1)
+-		return -ENOENT;
+-	if (memcmp(block, "RSCE", 4) || get_unaligned_le16(block + 4) ||
+-	    get_unaligned_le16(block + 6) || block[8] != 1 || block[10] != 1)
+-		return -EINVAL;
+-	index = block[9];
+-	entries = get_unaligned_le32(block + 12);
+-	if (!index || entries > part.size || index > part.size - entries)
+-		return -EINVAL;
+-	for (i = 0; i < entries; i++) {
+-		if (blk_dread(desc, part.start + index + i, 1, block) != 1)
+-			return -EIO;
+-		if (memcmp(block, "ENTR", 4) || strnlen((char *)block + 4, 220) == 220)
+-			return -EINVAL;
+-		if (strcmp((char *)block + 4, name))
++	if (!desc)
++		return -ENODEV;
++	for (slot = 0; slot < ARRAY_SIZE(slots); slot++) {
++		index = part_get_info_by_name(desc, slots[slot], &part);
++		if (index < 0 || fs_set_blk_dev_with_part(desc, index) ||
++		    fs_size(name, &bytes))
+ 			continue;
+-		offset = get_unaligned_le32(block + 260);
+-		bytes = get_unaligned_le32(block + 264);
+-		count = DIV_ROUND_UP(bytes, 512);
+-		if (bytes < sizeof(struct bmp_header) || bytes > 320 * 320 * 4 + 4096 ||
+-		    offset < index + entries || offset > part.size || count > part.size - offset)
++		if (bytes < sizeof(struct bmp_header) || bytes > 320 * 320 * 4 + 4096)
+ 			return -EINVAL;
+-		bmp = memalign(ARCH_DMA_MINALIGN, count * 512);
++		bmp = memalign(ARCH_DMA_MINALIGN, bytes);
+ 		if (!bmp)
+ 			return -ENOMEM;
+-		if (blk_dread(desc, part.start + offset, count, bmp) != count) {
++		if (fs_set_blk_dev_with_part(desc, index) ||
++		    fs_read(name, (ulong)bmp, 0, bytes, &actual) || actual != bytes) {
+ 			ret = -EIO;
+ 			goto out;
+ 		}
+-		/* Only the approved full-screen uncompressed BMP contract is accepted. */
+ 		if (memcmp(bmp, "BM", 2) || get_unaligned_le32(bmp + 2) != bytes ||
+ 		    get_unaligned_le32(bmp + 18) != 320 ||
+ 		    get_unaligned_le32(bmp + 22) != 320 ||
+@@ -88,7 +73,7 @@ void e1_loader_indicator(void)
+ 	writel(0xc0000000, 0xff000000);
+ 	setbits_le32(0xff220000, BIT(7));
+ 	setbits_le32(0xff220004, BIT(7));
+-	/* Missing/failed BMP must not prevent recovery through USB. */
++	/* Missing/failed BMP must not prevent USB loader access. */
+ 	if (e1_show_bmp("logo_loader.bmp"))
+ 		printf("E1: loader BMP unavailable\n");
+ }

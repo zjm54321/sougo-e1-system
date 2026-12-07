@@ -1,0 +1,57 @@
+/dts-v1/;
+
+/ {
+	description = "E1 Mainline U-Boot with stock BL31";
+	#address-cells = <1>;
+	images {
+		atf@1 {
+			description = "Stock BL31 DRAM segment";
+			data = /incbin/("atf_1.bin");
+			type = "firmware";
+			arch = "arm64";
+			os = "arm-trusted-firmware";
+			compression = "none";
+			load = <0x00040000>;
+			entry = <0x00040000>;
+			hash-1 { algo = "sha256"; };
+		};
+		atf@2 {
+			description = "Stock BL31 SRAM segment";
+			data = /incbin/("atf_2.bin");
+			type = "firmware";
+			arch = "arm64";
+			os = "arm-trusted-firmware";
+			compression = "none";
+			load = <0xfff82000>;
+			hash-1 { algo = "sha256"; };
+		};
+		uboot@1 {
+			description = "Mainline U-Boot v2026.10";
+			data = /incbin/("u-boot-nodtb.bin");
+			type = "standalone";
+			arch = "arm64";
+			os = "u-boot";
+			compression = "none";
+			load = <0x00600000>;
+			entry = <0x00600000>;
+			hash-1 { algo = "sha256"; };
+		};
+		fdt@1 {
+			description = "rk3308-e1 control DTB";
+			data = /incbin/("rk3308-e1.dtb");
+			type = "flat_dt";
+			arch = "arm64";
+			compression = "none";
+			hash-1 { algo = "sha256"; };
+		};
+	};
+	configurations {
+		default = "conf-1";
+		conf-1 {
+			description = "E1 Recorder";
+			firmware = "atf@1";
+			loadables = "uboot@1", "atf@2";
+			fdt = "fdt@1";
+		};
+	};
+};

@@ -1,3 +1,71 @@
+--- a/sound/soc/rockchip/rockchip_multicodecs.c
++++ b/sound/soc/rockchip/rockchip_multicodecs.c
+@@ -356,23 +356,34 @@
+ static int mc_switch_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+ {
+ 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+-	struct multicodecs_data *mc_data = snd_soc_card_get_drvdata(card);
+ 	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+-	struct gpio_desc *gpio = mc->reg == 1 ? mc_data->hp_ctl_gpio : mc_data->spk_ctl_gpio;
+-
+-	ucontrol->value.integer.value[0] = gpiod_get_value_cansleep(gpio);
++
++	ucontrol->value.integer.value[0] = snd_soc_dapm_get_pin_status(&card->dapm,
++					mc->reg == 1 ? "Headphone" : "Speaker");
+ 	return 0;
+ }
+ 
+ static int mc_switch_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
+ {
+ 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+-	struct multicodecs_data *mc_data = snd_soc_card_get_drvdata(card);
+ 	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+-	struct gpio_desc *gpio = mc->reg == 1 ? mc_data->hp_ctl_gpio : mc_data->spk_ctl_gpio;
+-
+-	gpiod_set_value_cansleep(gpio, ucontrol->value.integer.value[0] ? 1 : 0);
+-	return 0;
++	const char *pin = mc->reg == 1 ? "Headphone" : "Speaker";
++	bool enable = !!ucontrol->value.integer.value[0];
++	int ret;
++
++	if (ucontrol->value.integer.value[0] < 0 || ucontrol->value.integer.value[0] > 1)
++		return -EINVAL;
++	if (snd_soc_dapm_get_pin_status(&card->dapm, pin) == enable)
++		return 0;
++	/* Legacy 'spk switch'/'hp switch' must not bypass DAC bias and PA timing.
++	 * DAPM sequences DAC PRE_PMU before Speaker POST_PMU, and PA PRE_PMD
++	 * before DAC POST_PMD (soc-dapm.c power-up/down sequence tables). */
++	ret = enable ? snd_soc_dapm_enable_pin(&card->dapm, pin) :
++		       snd_soc_dapm_disable_pin(&card->dapm, pin);
++	if (ret)
++		return ret;
++	ret = snd_soc_dapm_sync(&card->dapm);
++	return ret ? ret : 1;
+ }
+ 
+ static const struct snd_kcontrol_new mc_controls[] = {
+@@ -908,6 +919,9 @@
+ 		mc_data->mclk_fs = val;
+ 	if (!of_property_read_u32(np, "rockchip,pre-power-on-delay-ms", &val))
+ 		mc_data->pre_poweron_delayms = val;
++	/* Board PA settling delay, applied after the codec's DAC DAPM event. */
++	if (!of_property_read_u32(np, "pa-ctl-delay-ms", &val))
++		mc_data->pre_poweron_delayms = val;
+ 	if (!of_property_read_u32(np, "rockchip,post-power-down-delay-ms", &val))
+ 		mc_data->post_powerdown_delayms = val;
+ 
+@@ -996,6 +1010,11 @@
+ 	struct multicodecs_data *mc_data = platform_get_drvdata(pdev);
+ 
+ 	cancel_delayed_work_sync(&mc_data->handler);
++
++	/* Mute external amplifiers before the PMIC removes their power rails. */
++	gpiod_set_value_cansleep(mc_data->spk_ctl_gpio, 0);
++	gpiod_set_value_cansleep(mc_data->hp_ctl_gpio, 0);
++	msleep(40);
+ }
+ 
+ static const struct of_device_id rockchip_multicodecs_of_match[] = {
 --- a/sound/soc/codecs/rk3308_codec.c
 +++ b/sound/soc/codecs/rk3308_codec.c
 @@ -13,6 +13,7 @@

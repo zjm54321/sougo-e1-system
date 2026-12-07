@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+#include "../../../dts/upstream/src/arm64/rockchip/rk3308.dtsi"
+
+/ {
+	model = "Sogou E1 (RK3308B)";
+	compatible = "sogou,e1-rk3308b", "rockchip,rk3308";
+
+	aliases {
+		mmc0 = &emmc;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+	};
+	chosen { stdout-path = "serial2:1500000n8"; };
+	memory@0 { device_type = "memory"; reg = <0 0 0 0x20000000>; };
+	lcd: lcd@ff2e0000 {
+		compatible = "sogou,e1-rk3308-mcu-lcd";
+		reg = <0 0xff2e0000 0 0x200>;
+		clocks = <&cru DCLK_VOP>;
+		clock-names = "dclk";
+		pinctrl-names = "default";
+		pinctrl-0 = <&e1_lcdc_8bit>;
+		reset-gpios = <&gpio0 RK_PC4 GPIO_ACTIVE_LOW>;
+		backlight-pwm = <&pwm1>;
+		/* Byte-for-byte approved working kernel panel sequence (MADCTL 0x48). */
+		panel-init-sequence = <0x10111 0x1f0 0x10001c3 0x1f0 0x1000196 0x12a 0x1000100 0x1000100 0x1000101 0x100013f 0x12b 0x1000100 0x1000100 0x1000101 0x100013f 0x1b6 0x100018a 0x1000107 0x100013b 0x1b5 0x1000120 0x1000120 0x1000100 0x1000120 0x1b1 0x10001a0 0x1000109 0x136 0x1000148 0x1b4 0x1000100 0x1c1 0x1000100 0x1c5 0x100012e 0x121 0x1e4 0x1000131 0x1e8 0x1000140 0x1000184 0x100011b 0x100011b 0x1000110 0x1000103 0x10001b8 0x1000133 0x1e0 0x10001f0 0x1000107 0x100010c 0x100010a 0x1000108 0x1000125 0x1000137 0x1000154 0x1000150 0x1000138 0x1000114 0x1000112 0x100012f 0x100013f 0x1e1 0x10001f0 0x1000107 0x100010c 0x100010b 0x1000109 0x1000125 0x1000136 0x1000143 0x100014e 0x1000108 0x1000112 0x1000116 0x100012f 0x100013f 0x1f0 0x100013c 0x1f0 0x1000169 0x13a 0x1000106 0x100129 0x12c>;
+	};
+
+	vcc_3v3: regulator-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+	vcc_1v8: regulator-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+};
+
+/* No DDR initialization or PMIC rail changes: the stock DDR loader owns both. */
+&emmc {
+	status = "okay";
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	max-frequency = <52000000>;
+	non-removable;
+	disable-wp;
+	no-sd;
+	no-sdio;
+	pinctrl-names = "default";
+	pinctrl-0 = <&emmc_bus8 &emmc_clk &emmc_cmd>;
+};
+&uart2 { status = "okay"; pinctrl-0 = <&uart2m0_xfer>; };
+&i2c1 { status = "okay"; clock-frequency = <400000>; };
+&i2c2 { status = "okay"; clock-frequency = <100000>; };
+&gpio0 {
+	i2c-pdn {
+		gpio-hog;
+		gpios = <RK_PB0 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "i2c-pdn";
+	};
+};
+&saradc { status = "okay"; vref-supply = <&vcc_1v8>; };
+&pwm1 { status = "okay"; };
+&usb20_otg {
+	status = "okay";
+	dr_mode = "peripheral";
+	g-np-tx-fifo-size = <16>;
+	g-rx-fifo-size = <256>;
+	g-tx-fifo-size = <128 128 128 128 64 64>;
+};
+&u2phy { status = "okay"; };
+&u2phy_otg { status = "okay"; };
+
+&pinctrl {
+	lcdc-e1 {
+		e1_lcdc_8bit: lcdc-8bit {
+			rockchip,pins = <1 RK_PA0 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA1 1 &pcfg_pull_none_4ma>, <1 RK_PA2 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA3 1 &pcfg_pull_none_4ma>, <1 RK_PA4 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA5 1 &pcfg_pull_none_4ma>, <1 RK_PA6 1 &pcfg_pull_none_4ma>,
+				<1 RK_PA7 1 &pcfg_pull_none_4ma>, <1 RK_PB0 1 &pcfg_pull_none_4ma>,
+				<1 RK_PB1 1 &pcfg_pull_none_4ma>, <1 RK_PB2 1 &pcfg_pull_none_4ma>,
+				<1 RK_PB3 1 &pcfg_pull_none_4ma>;
+		};
+	};
+};
