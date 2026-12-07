@@ -32,12 +32,12 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"],
 tar = { version = "0.4", default-features = false, optional = true }
 # The official DF runtime requires this coherent tract family: later 0.21
 # releases change ndarray and Graph::symbol_table despite semver compatibility.
-tract-onnx = { version = "=0.21.4", optional = true }
+tract-onnx = { version = "=0.23.11", optional = true }
 tract-core = { version = "=0.21.4", optional = true }
 tract-data = { version = "=0.21.4", optional = true }
 tract-hir = { version = "=0.21.4", optional = true }
 tract-linalg = { version = "=0.21.4", optional = true }
-tract-nnef = { version = "=0.21.4", optional = true }
+tract-nnef = { version = "=0.23.11", optional = true }
 tract-onnx-opl = { version = "=0.21.4", optional = true }
 tract-pulse = { version = "=0.21.4", optional = true }
 tract-pulse-opl = { version = "=0.21.4", optional = true }
