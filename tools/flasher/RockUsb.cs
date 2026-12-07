@@ -9,7 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-namespace RkSafeFlasher
+namespace E1Flasher
 {
     internal static class Native
     {
@@ -136,17 +136,12 @@ namespace RkSafeFlasher
 
     internal sealed class Logger : IDisposable
     {
-        private readonly StreamWriter _writer;
+        private readonly Action<string> _sink;
         private readonly object _lock = new object();
 
-        public string LogPath { get; private set; }
-
-        public Logger(string logPath)
+        public Logger(Action<string> sink)
         {
-            LogPath = logPath;
-            Directory.CreateDirectory(Path.GetDirectoryName(logPath));
-            _writer = new StreamWriter(logPath, false, new UTF8Encoding(false));
-            _writer.AutoFlush = true;
+            _sink = sink;
         }
 
         public void Info(string msg)
@@ -154,8 +149,7 @@ namespace RkSafeFlasher
             string line = string.Format("[{0:HH:mm:ss}] {1}", DateTime.Now, msg);
             lock (_lock)
             {
-                Console.WriteLine(line);
-                _writer.WriteLine(line);
+                if (_sink != null) _sink(line);
             }
         }
 
@@ -164,20 +158,19 @@ namespace RkSafeFlasher
             string line = string.Format("[{0:HH:mm:ss}] {1}", DateTime.Now, msg);
             lock (_lock)
             {
-                _writer.WriteLine(line);
+                if (_sink != null) _sink(line);
             }
         }
 
         public void Dispose()
         {
-            _writer.Dispose();
         }
     }
 
     internal sealed class RockusbDevice : IDisposable
     {
         // No erase / upgrade-loader commands. The sole eMMC write route is
-        // WriteLba, gated by preflight, exact capacity, and the immutable IDB guard.
+        // WriteLba, gated by preflight, exact capacity, and explicit session IDB permission.
         public const byte OP_TEST_UNIT_READY = 0x00;
         public const byte OP_READ_FLASH_INFO = 0x1A;
         public const byte OP_LBA_READ_10 = 0x14;
@@ -193,13 +186,15 @@ namespace RkSafeFlasher
         private IntPtr _evWrite = IntPtr.Zero;
         private uint _tag = 0x1000;
         private bool _capacityChecked;
+        private readonly bool _idbUnlocked;
 
         public string DevicePath { get { return _devicePath; } }
         public bool PipesOpen { get { return _hPipeIn != Native.INVALID_HANDLE_VALUE && _hPipeOut != Native.INVALID_HANDLE_VALUE; } }
 
-        public RockusbDevice(string devicePath)
+        public RockusbDevice(string devicePath, bool idbUnlocked = false)
         {
             _devicePath = devicePath;
+            _idbUnlocked = idbUnlocked;
         }
 
         private static void EnforceOpcode(byte opcode)
@@ -583,14 +578,14 @@ namespace RkSafeFlasher
         {
             // Repeat at the final hardware boundary; JSON cannot disable these checks.
             if (!_capacityChecked) throw new InvalidOperationException("FATAL: capacity not checked");
-            Safety.CheckRange(entry.Start, entry.Sectors, entry.Kind, entry.AllowTrust);
+            Safety.CheckRange(entry.Start, entry.Sectors, entry.Kind, entry.AllowTrust, true, _idbUnlocked);
             if (!entry.Validated || count == 0 || count > 128 || offsetSectors > entry.Sectors ||
                 (ulong)count > entry.Sectors - offsetSectors || data.Length < count * 512)
                 throw new InvalidOperationException("FATAL: write is outside validated entry");
             if ((entry.Kind == "gpt_primary" || entry.Kind == "gpt_backup") && !entry.GptValidated)
                 throw new InvalidOperationException("FATAL: GPT signature/CRC was not validated");
             uint lba = checked((uint)(entry.Start + offsetSectors));
-            Safety.CheckRange(lba, count, entry.Kind, entry.AllowTrust, false);
+            Safety.CheckRange(lba, count, entry.Kind, entry.AllowTrust, false, _idbUnlocked);
             uint tag;
             byte[] cbw = BuildCbw(OP_LBA_WRITE_10, (uint)count * 512, 0x00, 10, out tag);
             cbw[17] = (byte)(lba >> 24); cbw[18] = (byte)(lba >> 16);
@@ -649,16 +644,21 @@ namespace RkSafeFlasher
         public const ulong TotalSectors = 60620800;
         public const ulong BackupStart = TotalSectors - 33;
 
-        public static bool Overlaps(ulong start, ulong count, ulong first, ulong last)
+        public static bool IsIdbRange(ulong start, ulong count)
         {
-            return count != 0 && start <= last && start + count - 1 >= first;
+            return count > 0 && start >= 34 && start <= 0x1FFF && count <= 0x2000 - start;
         }
 
-        public static void CheckRange(ulong start, ulong count, string kind, bool allowTrust, bool wholeEntry = true)
+        public static bool Overlaps(ulong start, ulong count, ulong first, ulong last)
+        {
+            return count != 0 && start <= last && (start >= first || count - 1 >= first - start);
+        }
+
+        public static void CheckRange(ulong start, ulong count, string kind, bool allowTrust, bool wholeEntry = true, bool idbUnlocked = false)
         {
             if (count == 0 || start >= TotalSectors || count > TotalSectors - start)
                 throw new InvalidOperationException("FATAL: write outside 60620800-sector eMMC");
-            if (Overlaps(start, count, 34, 0x1FFF))
+            if (Overlaps(start, count, 34, 0x1FFF) && !idbUnlocked)
                 throw new InvalidOperationException("FATAL: FORBIDDEN IDB write overlaps LBA 34..0x1FFF (stock DDR V1.29 + Boot1); write blocked");
             if (Overlaps(start, count, 0x3000, 0x3FFF) && !allowTrust)
                 throw new InvalidOperationException("FATAL: trust overlap requires entry allow_trust=true");
@@ -670,8 +670,10 @@ namespace RkSafeFlasher
                 throw new InvalidOperationException("FATAL: primary GPT must be exactly LBA 0..33");
             if (kind == "gpt_backup" && (start < BackupStart || (wholeEntry && (start != BackupStart || count != 33))))
                 throw new InvalidOperationException("FATAL: backup GPT must be exactly LBA 60620767..60620799");
-            if (kind != "partition" && kind != "gpt_primary" && kind != "gpt_backup")
+            if (kind != "partition" && kind != "idb" && kind != "gpt_primary" && kind != "gpt_backup")
                 throw new InvalidOperationException("FATAL: unknown entry kind: " + kind);
+            if (kind == "idb" && (start < 34 || start > 0x1FFF || count > 0x2000 - start))
+                throw new InvalidOperationException("FATAL: IDB image must stay within LBA 34..0x1FFF");
         }
     }
 
@@ -679,7 +681,7 @@ namespace RkSafeFlasher
     {
         public string Name, Kind, Image, Sha256;
         public ulong Start, Sectors, MaxSectors;
-        public bool AllowTrust, Validated, GptValidated;
+        public bool AllowTrust, Validated, GptValidated, SkipWrite;
         public FileStream Stream;
         public long ImageBytes;
         public byte[] GptBytes;
@@ -688,7 +690,7 @@ namespace RkSafeFlasher
 
     internal static class Gpt
     {
-        private static uint Crc(byte[] data, int offset, int length)
+        public static uint Crc(byte[] data, int offset, int length)
         {
             uint crc = 0xFFFFFFFF;
             for (int i = offset; i < offset + length; i++)
@@ -699,48 +701,21 @@ namespace RkSafeFlasher
             return ~crc;
         }
 
-        private static void Put(byte[] b, int offset, byte[] value) { Buffer.BlockCopy(value, 0, b, offset, value.Length); }
-        private static void U32(byte[] b, int offset, uint value) { Put(b, offset, BitConverter.GetBytes(value)); }
-        private static void U64(byte[] b, int offset, ulong value) { Put(b, offset, BitConverter.GetBytes(value)); }
-
-        public static byte[] Build(bool primary)
+        public static List<Partition> Parse(byte[] primary)
         {
-            byte[] array = new byte[16384];
-            string[] names = { "uboot", "trust", "misc", "boot", "oem", "log", "rootfs" };
-            ulong[] starts = { 0x2000, 0x3000, 0x4000, 0x4800, 0xE800, 0x2E800, 0x30800 };
-            ulong[] sizes = { 0x1000, 0x1000, 0x800, 0xA000, 0x20000, 0x2000, Safety.BackupStart - 0x30800 };
-            string[] guids = {
-                "6c6f6700-0000-4b53-8000-1d2800000002", "6c6f6700-0000-4b53-8000-1d2800000003",
-                "6c6f6700-0000-4b53-8000-1d2800000004", "6c6f6700-0000-4b53-8000-1d2800000005",
-                "6c6f6700-0000-4b53-8000-1d2800000006", "6c6f6700-0000-4b53-8000-1d2800000001",
-                "b5a86557-525d-4b47-9535-c704f7e32a64" };
-            for (int i = 0; i < names.Length; i++)
+            Validate(primary, true);
+            List<Partition> result = new List<Partition>();
+            for (int i = 0; i < 128; i++)
             {
-                int off = i * 128;
-                Put(array, off, new Guid("0fc63daf-8483-4772-8e79-3d69d8477de4").ToByteArray());
-                Put(array, off + 16, new Guid(guids[i]).ToByteArray());
-                U64(array, off + 32, starts[i]); U64(array, off + 40, starts[i] + sizes[i] - 1);
-                Put(array, off + 56, Encoding.Unicode.GetBytes(names[i]));
+                int off = 1024 + i * 128;
+                bool used = false;
+                for (int j = 0; j < 16; j++) used |= primary[off + j] != 0;
+                if (!used) continue;
+                ulong first = BitConverter.ToUInt64(primary, off + 32);
+                ulong last = BitConverter.ToUInt64(primary, off + 40);
+                string name = Encoding.Unicode.GetString(primary, off + 56, 72).TrimEnd('\0');
+                result.Add(new Partition { Name = name, Start = first, Sectors = last - first + 1 });
             }
-            byte[] header = new byte[512];
-            Put(header, 0, Encoding.ASCII.GetBytes("EFI PART")); U32(header, 8, 0x10000); U32(header, 12, 92);
-            U64(header, 24, primary ? 1UL : Safety.TotalSectors - 1);
-            U64(header, 32, primary ? Safety.TotalSectors - 1 : 1UL);
-            U64(header, 40, 34); U64(header, 48, Safety.BackupStart - 1);
-            Put(header, 56, new Guid("b5a86557-525d-4b47-9535-c704f7e32a65").ToByteArray());
-            U64(header, 72, primary ? 2UL : Safety.BackupStart);
-            U32(header, 80, 128); U32(header, 84, 128); U32(header, 88, Crc(array, 0, array.Length));
-            U32(header, 16, Crc(header, 0, 92));
-            byte[] result = new byte[(primary ? 34 : 33) * 512];
-            Put(result, primary ? 512 : 16384, header); Put(result, primary ? 1024 : 0, array);
-            if (primary)
-            {
-                result[447] = 0; result[448] = 2; result[450] = 0xEE;
-                result[451] = 0xFF; result[452] = 0xFF; result[453] = 0xFF;
-                U32(result, 454, 1); U32(result, 458, (uint)(Safety.TotalSectors - 1));
-                result[510] = 0x55; result[511] = 0xAA;
-            }
-            Validate(result, primary);
             return result;
         }
 
@@ -787,18 +762,176 @@ namespace RkSafeFlasher
         }
     }
 
-    internal static class Program
+    internal sealed class Partition
     {
-        private const string DdrHash = "6f926833f8978fd1512545b43d09a1145a2a6ee6d7851351526480277dc5ec6d";
-        private const string PlugHash = "1462df4ad323e58711461f1c7ffd16d5c2da981afb42086d2c3169d05d368a04";
-        private static readonly List<Entry> Entries = new List<Entry>();
+        public string Name;
+        public ulong Start, Sectors;
+    }
 
-        private static string Hash(Stream stream)
+    internal sealed class SplInfo
+    {
+        public uint IdBLba;
+        public ulong Start, Sectors;
+        public string Sha256;
+    }
+
+    internal static class IdB
+    {
+        // On-disk bytes 3B-8C-DC-FC; BitConverter reads the little-endian value FCDC8C3B.
+        public const uint EncryptedHeaderMagic = 0xFCDC8C3Bu;
+        // Stock RK3308 IDB sector 0 is encrypted. DDR at sector 4 is plain RK33.
+        private static readonly byte[] RkRc4Key =
+            { 0x7c, 0x4e, 0x03, 0x04, 0x55, 0x05, 0x09, 0x07,
+              0x2d, 0x2c, 0x7b, 0x38, 0x17, 0x0d, 0x17, 0x11 };
+
+        public static byte[] ContinuousRc4(byte[] input)
+        {
+            byte[] state = new byte[256], output = new byte[input.Length];
+            for (int n = 0; n < 256; n++) state[n] = (byte)n;
+            int j = 0;
+            for (int n = 0; n < 256; n++)
+            {
+                j = (j + state[n] + RkRc4Key[n % RkRc4Key.Length]) & 255;
+                byte t = state[n]; state[n] = state[j]; state[j] = t;
+            }
+            int i = 0; j = 0;
+            for (int n = 0; n < input.Length; n++)
+            {
+                i = (i + 1) & 255; j = (j + state[i]) & 255;
+                byte t = state[i]; state[i] = state[j]; state[j] = t;
+                output[n] = (byte)(input[n] ^ state[(state[i] + state[j]) & 255]);
+            }
+            return output;
+        }
+
+        public static byte[] ExtractStockDdr(byte[] head, out uint idbLba)
+        {
+            if (head.Length < 4 * 1024 * 1024)
+                throw new InvalidDataException("IDB extraction requires the complete LBA 0..0x1FFF (4 MiB) backup");
+            // Prefer original LBA 64; scan remaining standard IDB sectors for a valid redundant copy.
+            for (int lba = 64; lba < 0x2000; lba++)
+            {
+                int offset = lba * 512;
+                uint magic = BitConverter.ToUInt32(head, offset);
+                if (magic != EncryptedHeaderMagic && magic != 0x0FF0AA55u) continue;
+                byte[] sector = new byte[512];
+                Buffer.BlockCopy(head, offset, sector, 0, sector.Length);
+                if (magic == EncryptedHeaderMagic) sector = ContinuousRc4(sector);
+                if (BitConverter.ToUInt32(sector, 0) != 0x0FF0AA55u) continue;
+                int codeSec = BitConverter.ToUInt16(sector, 506);
+                int totalSec = BitConverter.ToUInt16(sector, 508);
+                if (codeSec == 0 || totalSec < codeSec || lba + 4 + totalSec > 0x2000) continue;
+                int ddrOffset = (lba + 4) * 512, length = codeSec * 512;
+                if (Encoding.ASCII.GetString(head, ddrOffset, 4) != "RK33") continue;
+                byte[] plain = new byte[length];
+                Buffer.BlockCopy(head, ddrOffset, plain, 0, length);
+                idbLba = (uint)lba;
+                return ContinuousRc4(plain); // ONE continuous stream, not restarted per sector.
+            }
+            throw new InvalidDataException("No valid RK3308 IDB/sector-4 RK33 DDR found in LBA 64..0x1FFF");
+        }
+
+        public static string IdentifyImage(byte[] prefix)
+        {
+            string four = prefix.Length >= 4 ? Encoding.ASCII.GetString(prefix, 0, 4) : "";
+            if (four == "ROCK" || four == "RK33") return "Rockchip " + four + " loader image";
+            if (prefix.Length >= 8 && Encoding.ASCII.GetString(prefix, 0, 8) == "LOADER  ")
+                return "LOADER container (written verbatim at the explicitly selected target)";
+            if (prefix.Length >= 4 && prefix[0] == 0xD0 && prefix[1] == 0x0D && prefix[2] == 0xFE && prefix[3] == 0xED)
+                return "FIT image";
+            if (prefix.Length >= 4 && BitConverter.ToUInt32(prefix, 0) == EncryptedHeaderMagic)
+                return "Rockchip encrypted IDB image";
+            return "Raw partition image";
+        }
+
+        public static SplInfo FindSpl(byte[] region, uint firstLba)
+        {
+            for (int offset = 0; offset + 512 <= region.Length; offset += 512)
+            {
+                uint lba = firstLba + (uint)(offset / 512);
+                if (lba < 64 || lba > 0x1FFF) continue;
+                uint magic = BitConverter.ToUInt32(region, offset);
+                if (magic != EncryptedHeaderMagic && magic != 0x0FF0AA55u) continue;
+                byte[] sector = new byte[512]; Buffer.BlockCopy(region, offset, sector, 0, 512);
+                if (magic == EncryptedHeaderMagic) sector = ContinuousRc4(sector);
+                if (BitConverter.ToUInt32(sector, 0) != 0x0FF0AA55u) continue;
+                int codeSec = BitConverter.ToUInt16(sector, 506), totalSec = BitConverter.ToUInt16(sector, 508);
+                if (codeSec == 0 || totalSec <= codeSec || lba + 4 + totalSec > 0x2000 ||
+                    offset + (4 + totalSec) * 512 > region.Length) continue;
+                int start = offset + (4 + codeSec) * 512, length = (totalSec - codeSec) * 512;
+                byte[] spl = new byte[length]; Buffer.BlockCopy(region, start, spl, 0, length);
+                return new SplInfo { IdBLba = lba, Start = lba + 4UL + (ulong)codeSec,
+                    Sectors = (ulong)(totalSec - codeSec), Sha256 = FlashPlan.HexHash(spl) };
+            }
+            throw new InvalidDataException("No complete Rockchip IDB SPL payload found in the supplied region");
+        }
+
+        public static bool ShouldSkip(bool requested, bool idbRange, string expectedHash, string actualHash)
+        {
+            return requested && idbRange && !string.IsNullOrEmpty(expectedHash) &&
+                string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    internal static class DdrSelection
+    {
+        public static string FindStock(string executableDirectory, string inputDirectory, string backupDirectory)
+        {
+            foreach (string dir in new string[] { inputDirectory, backupDirectory, executableDirectory })
+            {
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                string path = Path.Combine(dir, "ddr_stock_v129.bin");
+                if (File.Exists(path)) return Path.GetFullPath(path);
+            }
+            return null;
+        }
+
+        public static string Select(bool external, string stockPath, string externalPath)
+        {
+            string selected = external ? externalPath : stockPath;
+            if (string.IsNullOrWhiteSpace(selected) || !File.Exists(selected))
+                throw new FileNotFoundException(external ? "Select external 0x0471 DDR file" : "Stock DDR missing; extract this device's IDB first or select external DDR", selected);
+            return Path.GetFullPath(selected);
+        }
+
+        public static byte[] ReadRamFile(string path, Logger log)
+        {
+            FileInfo info = new FileInfo(path);
+            if (info.Length == 0)
+                throw new InvalidDataException("RAM payload is empty: " + path);
+            byte[] bytes = File.ReadAllBytes(path);
+            log.Info("RAM payload " + path + " SHA256=" + FlashPlan.HexHash(bytes));
+            return bytes;
+        }
+    }
+
+    internal sealed class FlashPlan : IDisposable
+    {
+        public readonly List<Entry> Entries = new List<Entry>();
+        public string DdrPath, UsbplugPath;
+
+        public static FlashPlan Single(string image, ulong lba, ulong maxSectors, bool allowTrust, bool idbUnlocked, Logger log, bool allowIdbComparison = false)
+        {
+            Dictionary<string, object> row = new Dictionary<string, object>();
+            row["name"] = Path.GetFileName(image);
+            row["kind"] = lba >= 34 && lba <= 0x1FFF ? "idb" : "partition";
+            row["image"] = Path.GetFullPath(image);
+            row["start_lba"] = lba.ToString(CultureInfo.InvariantCulture);
+            row["max_sectors"] = maxSectors.ToString(CultureInfo.InvariantCulture);
+            row["allow_trust"] = allowTrust;
+            Dictionary<string, object> data = new Dictionary<string, object>();
+            data["entries"] = new object[] { row };
+            FlashPlan result = new FlashPlan();
+            try { result.Preflight(data, Path.GetDirectoryName(Path.GetFullPath(image)), idbUnlocked, allowIdbComparison, log); return result; }
+            catch { result.Dispose(); throw; }
+        }
+
+        public static string Hash(Stream stream)
         {
             stream.Position = 0;
             using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(stream));
         }
-        private static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant(); }
+        public static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant(); }
         private static string Text(Dictionary<string, object> d, string key, string fallback)
         {
             object v; if (!d.TryGetValue(key, out v)) return fallback;
@@ -828,7 +961,7 @@ namespace RkSafeFlasher
         }
         private static string Resolve(string dir, string path) { return Path.GetFullPath(Path.Combine(dir, path)); }
 
-        private static Dictionary<string, object> LoadPlan(string path)
+        public static FlashPlan Load(string path, bool idbUnlocked, Logger log, bool allowIdbComparison = false)
         {
             JavaScriptSerializer json = new JavaScriptSerializer(); json.MaxJsonLength = 1024 * 1024;
             Dictionary<string, object> plan = json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
@@ -836,15 +969,44 @@ namespace RkSafeFlasher
             Keys(plan, new string[] { "version", "total_sectors", "description", "ddr", "usbplug", "build_gpt", "entries", "warnings" });
             if (Number(plan, "version", 0) != 1 || Number(plan, "total_sectors", 0) != Safety.TotalSectors)
                 throw new InvalidDataException("Plan requires version=1 and total_sectors=60620800");
-            return plan;
+            if (Flag(plan, "build_gpt"))
+                throw new InvalidDataException("build_gpt=true is obsolete; supply explicit primary/backup GPT images");
+            FlashPlan result = new FlashPlan();
+            try
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(path));
+                string ddr = Text(plan, "ddr", null), plug = Text(plan, "usbplug", null);
+                result.DdrPath = ddr == null ? null : Resolve(dir, ddr);
+                result.UsbplugPath = plug == null ? null : Resolve(dir, plug);
+                result.Preflight(plan, dir, idbUnlocked, allowIdbComparison, log);
+                object warnings;
+                if (plan.TryGetValue("warnings", out warnings))
+                {
+                    object[] ws = warnings as object[];
+                    if (ws == null) throw new InvalidDataException("warnings must be an array");
+                    foreach (object warning in ws)
+                    {
+                        if (!(warning is string)) throw new InvalidDataException("warning must be a string");
+                        log.Info("WARNING: " + warning);
+                    }
+                }
+                return result;
+            }
+            catch { result.Dispose(); throw; }
         }
 
-        private static void Preflight(Dictionary<string, object> plan, string dir, Logger log)
+        private static void CheckSourceRange(ulong start, ulong count, string kind, bool allowTrust,
+            bool wholeEntry, bool idbUnlocked, bool allowIdbComparison)
+        {
+            Safety.CheckRange(start, count, kind, allowTrust, wholeEntry,
+                idbUnlocked || (allowIdbComparison && Safety.IsIdbRange(start, count)));
+        }
+
+        private void Preflight(Dictionary<string, object> plan, string dir, bool idbUnlocked, bool allowIdbComparison, Logger log)
         {
             object obj; object[] rows;
             if (!plan.TryGetValue("entries", out obj) || (rows = obj as object[]) == null || rows.Length == 0)
                 throw new InvalidDataException("Plan entries must be a nonempty array");
-            bool build = Flag(plan, "build_gpt");
             foreach (object row in rows)
             {
                 Dictionary<string, object> d = row as Dictionary<string, object>;
@@ -858,8 +1020,8 @@ namespace RkSafeFlasher
                 e.Sectors = Number(d, "sectors", 0); e.MaxSectors = Number(d, "max_sectors", 0);
                 e.AllowTrust = Flag(d, "allow_trust"); e.Sha256 = Text(d, "sha256", null);
                 // Reject forbidden explicit ranges before even generating or opening images.
-                Safety.CheckRange(e.Start, e.Sectors == 0 ? 1UL : e.Sectors, e.Kind, e.AllowTrust, e.Sectors != 0);
-                if (e.MaxSectors != 0) Safety.CheckRange(e.Start, e.MaxSectors, e.Kind, e.AllowTrust);
+                CheckSourceRange(e.Start, e.Sectors == 0 ? 1UL : e.Sectors, e.Kind, e.AllowTrust, e.Sectors != 0, idbUnlocked, allowIdbComparison);
+                if (e.MaxSectors != 0) CheckSourceRange(e.Start, e.MaxSectors, e.Kind, e.AllowTrust, false, idbUnlocked, allowIdbComparison);
             }
             foreach (Entry e in Entries)
             {
@@ -870,21 +1032,22 @@ namespace RkSafeFlasher
                 if (e.Sectors == 0) e.Sectors = actual;
                 if (e.Sectors != actual) throw new InvalidDataException("sectors must equal image length rounded up to 512: " + e.Name);
                 if (e.MaxSectors != 0 && e.Sectors > e.MaxSectors) throw new InvalidDataException("Image exceeds partition max_sectors: " + e.Name);
-                Safety.CheckRange(e.Start, e.Sectors, e.Kind, e.AllowTrust);
+                CheckSourceRange(e.Start, e.Sectors, e.Kind, e.AllowTrust, true, idbUnlocked, allowIdbComparison);
                 byte[] first = new byte[4]; ReadImage(e, 0, first, first.Length);
                 if (BitConverter.ToUInt32(first, 0) == 0xED26FF3A) throw new InvalidDataException("Android sparse image is unsupported; convert to raw: " + e.Image);
+                byte[] prefix = new byte[8]; ReadImage(e, 0, prefix, prefix.Length);
+                log.Info(e.Name + ": " + IdB.IdentifyImage(prefix));
                 string hash = Hash(e.Stream);
                 if (e.Sha256 != null && !string.Equals(hash, e.Sha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("SHA256 mismatch: " + e.Image + " actual=" + hash);
                 e.Sha256 = hash;
                 if (e.Kind == "gpt_primary" || e.Kind == "gpt_backup")
                 {
+                    if (e.ImageBytes != (e.Kind == "gpt_primary" ? 34L : 33L) * 512)
+                        throw new InvalidDataException("GPT image length mismatch");
                     e.GptBytes = new byte[e.ImageBytes]; e.Stream.Position = 0;
                     ReadImage(e, 0, e.GptBytes, e.GptBytes.Length);
                     Gpt.Validate(e.GptBytes, e.Kind == "gpt_primary"); e.GptValidated = true;
-                    // Build in memory against the same locked input used for writes.
-                    if (build && HexHash(Gpt.Build(e.Kind == "gpt_primary")) != HexHash(e.GptBytes))
-                        throw new InvalidDataException("Generated GPT differs from deterministic Debian layout: " + e.Image);
                     log.Info("GPT EFI PART/header CRC32/array CRC32 verified: " + e.Name);
                 }
                 e.Validated = true;
@@ -908,12 +1071,14 @@ namespace RkSafeFlasher
                 // GPT is committed last, after payloads; backup before primary.
                 Entries.Remove(primary); Entries.Remove(backup); Entries.Add(backup); Entries.Add(primary);
             }
-            log.Info("Preflight PASSED. IDB LBA 34..0x1FFF hard guard active. No USB has been opened.");
+            log.Info("Preflight PASSED. IDB guard " + (idbUnlocked ? "EXPLICITLY UNLOCKED" : "ON") + ". No USB has been opened.");
+            if (allowIdbComparison && !idbUnlocked)
+                log.Info("IDB candidates are comparison-only: live SPL SHA256 match (or exact IDB match for unparsed raw images) is required to skip; mismatches remain blocked before any write.");
         }
 
-        private static string HexHash(byte[] bytes) { using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(bytes)); }
+        public static string HexHash(byte[] bytes) { using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(bytes)); }
 
-        private static void ReadImage(Entry e, ulong byteOffset, byte[] buf, int count)
+        public static void ReadImage(Entry e, ulong byteOffset, byte[] buf, int count)
         {
             Array.Clear(buf, 0, count);
             if (byteOffset >= (ulong)e.ImageBytes) return;
@@ -925,6 +1090,24 @@ namespace RkSafeFlasher
                 if (got <= 0) throw new EndOfStreamException("Image changed/truncated: " + e.Image);
                 done += got;
             }
+        }
+
+        public void Dispose() { foreach (Entry entry in Entries) entry.Dispose(); }
+    }
+
+    internal static class RockUsb
+    {
+        public static byte[] ReadRegion(RockusbDevice device, uint lba, ulong sectors)
+        {
+            byte[] result = new byte[checked((int)(sectors * 512))], buffer = new byte[65536];
+            for (ulong done = 0; done < sectors; )
+            {
+                ushort count = (ushort)Math.Min(128UL, sectors - done);
+                device.ReadLba(checked((uint)(lba + done)), count, buffer, 15000);
+                Buffer.BlockCopy(buffer, 0, result, checked((int)(done * 512)), count * 512);
+                done += count;
+            }
+            return result;
         }
 
         private static List<string> Enumerate(Guid guid)
@@ -956,7 +1139,7 @@ namespace RkSafeFlasher
             return results;
         }
 
-        private static string Find(string pid)
+        public static string Find(string pid)
         {
             List<string> paths = Enumerate(Native.GUID_DEVINTERFACE_USB_DEVICE); paths.AddRange(Enumerate(Native.GUID_ROCKUSB_ALT));
             HashSet<string> unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -984,22 +1167,21 @@ namespace RkSafeFlasher
             throw new IOException("Timed out waiting for VID_2207 " + (pid ?? "PID_330D/PID_330E") + "; install rockusb.sys and enter Loader");
         }
 
-        private static byte[] CheckRamImage(string path, string hash)
-        {
-            byte[] bytes = File.ReadAllBytes(path);
-            if (HexHash(bytes) != hash) throw new InvalidDataException("RAM loader SHA256 mismatch: " + path);
-            return bytes;
-        }
-
-        private static RockusbDevice Connect(byte[] ddr, byte[] plug, Logger log)
+        public static RockusbDevice Connect(byte[] ddr, byte[] plug, Logger log, bool idbUnlocked, bool acceptStockLoader)
         {
             string path = WaitPath(null, 120); log.Info("USB device: " + path);
             RockusbDevice dev = null;
             try
             {
-                dev = new RockusbDevice(path); dev.Open(false);
+                dev = new RockusbDevice(path, idbUnlocked); dev.Open(false);
                 // Distinguish U-Boot Loader (PID_330D), already-loaded RAM usbplug (PID_330E + TUR ok), and raw Maskrom (PID_330E + TUR fails).
                 bool isLoader = path.ToLowerInvariant().Contains("pid_330d");
+                if (isLoader && acceptStockLoader)
+                {
+                    dev.TestUnitReady(2500); dev.CheckExactCapacity(log);
+                    log.Info("Using factory Loader read-only for initial IDB/DDR extraction.");
+                    return dev;
+                }
                 if (!isLoader && dev.PipesOpen)
                 {
                     bool alreadyUsbplug = false;
@@ -1012,14 +1194,16 @@ namespace RkSafeFlasher
                         return dev;
                     }
                 }
+                if (ddr == null || plug == null)
+                    throw new InvalidOperationException("Maskrom/RAM Loader requires selected 0x0471 DDR and 0x0472 usbplug files. For first backup enter factory Loader (PID_330D), or select external DDR.");
                 if (isLoader)
                 {
                     log.Info("Switching Loader to volatile Maskrom: 0xFF subcode=3; no IDB write");
                     dev.SwitchLoaderToMaskromVolatile(3000); dev.Dispose(); dev = null;
                     Thread.Sleep(1500); path = WaitPath("pid_330e", 20);
-                    dev = new RockusbDevice(path); dev.OpenControlOnly();
+                    dev = new RockusbDevice(path, idbUnlocked); dev.OpenControlOnly();
                 }
-                log.Info("RAM-only stock DDR V1.29 0x0471"); dev.BootRomDownloadRamOnly(0x0471, ddr, log);
+                log.Info("RAM-only selected DDR 0x0471"); dev.BootRomDownloadRamOnly(0x0471, ddr, log);
                 Thread.Sleep(250);
                 log.Info("RAM-only nolimit usbplug 0x0472"); dev.BootRomDownloadRamOnly(0x0472, plug, log);
                 dev.Dispose(); dev = null; Thread.Sleep(1000);
@@ -1029,7 +1213,7 @@ namespace RkSafeFlasher
                     path = Find(null);
                     if (path != null)
                     {
-                        dev = new RockusbDevice(path);
+                        dev = new RockusbDevice(path, idbUnlocked);
                         try { dev.Open(true); dev.TestUnitReady(2000); dev.CheckExactCapacity(log); return dev; }
                         catch (InvalidOperationException) { throw; }
                         catch (IOException ex) { last = ex; dev.Dispose(); dev = null; }
@@ -1042,16 +1226,18 @@ namespace RkSafeFlasher
             catch { if (dev != null) dev.Dispose(); throw; }
         }
 
-        private static void Progress(Logger log, string operation, Entry e, ulong done, ulong total, Stopwatch sw, ref long last)
+        private static void Progress(Logger log, Action<string,ulong,ulong,double> progress, string operation, Entry e, ulong done, ulong total, Stopwatch sw, ref long last)
         {
-            if (sw.ElapsedMilliseconds - last < 1000 && done != total) return;
+            if (sw.ElapsedMilliseconds - last < 200 && done != total) return;
             last = sw.ElapsedMilliseconds;
             double speed = done * 512.0 / 1048576 / Math.Max(sw.Elapsed.TotalSeconds, 0.001);
+            if (progress != null) progress(operation + " " + e.Name, done, total, speed);
+            if (done != total && sw.ElapsedMilliseconds % 1000 >= 200) return;
             log.Info(string.Format(CultureInfo.InvariantCulture, "{0} {1}: {2:F1}% {3}/{4} sectors {5:F1} MiB/s ETA {6:F0}s",
                 operation, e.Name, done * 100.0 / total, done, total, speed, (total - done) * 512.0 / 1048576 / Math.Max(speed, 0.001)));
         }
 
-        private static void WriteEntry(RockusbDevice dev, Entry e, Logger log)
+        public static void WriteEntry(RockusbDevice dev, Entry e, Logger log, Action<string,ulong,ulong,double> progress)
         {
             byte[] buf = new byte[65536]; Stopwatch sw = Stopwatch.StartNew(); long last = 0;
             using (SHA256 sha = SHA256.Create())
@@ -1059,19 +1245,20 @@ namespace RkSafeFlasher
                 for (ulong offset = 0; offset < e.Sectors; )
                 {
                     ushort count = (ushort)Math.Min(128UL, e.Sectors - offset);
-                    int n = count * 512; ReadImage(e, offset * 512, buf, n);
+                    int n = count * 512; FlashPlan.ReadImage(e, offset * 512, buf, n);
                     int imageN = (int)Math.Min((ulong)n, (ulong)e.ImageBytes > offset * 512 ? (ulong)e.ImageBytes - offset * 512 : 0);
                     sha.TransformBlock(buf, 0, imageN, buf, 0);
                     dev.WriteLba(e, offset, count, buf); offset += count;
-                    Progress(log, "WRITE", e, offset, e.Sectors, sw, ref last);
+                    Progress(log, progress, "WRITE", e, offset, e.Sectors, sw, ref last);
                 }
                 sha.TransformFinalBlock(new byte[0], 0, 0);
-                if (Hex(sha.Hash) != e.Sha256) throw new IOException("Input image changed during write: " + e.Name);
+                if (FlashPlan.Hex(sha.Hash) != e.Sha256) throw new IOException("Input image changed during write: " + e.Name);
             }
         }
 
-        private static void VerifyRange(RockusbDevice dev, Entry e, ulong start, ulong count, Logger log)
+        public static void VerifyEntry(RockusbDevice dev, Entry e, Logger log, Action<string,ulong,ulong,double> progress)
         {
+            ulong start = 0, count = e.Sectors;
             byte[] expected = new byte[65536], actual = new byte[65536];
             Stopwatch sw = Stopwatch.StartNew(); long last = 0;
             using (SHA256 local = SHA256.Create()) using (SHA256 remote = SHA256.Create())
@@ -1079,80 +1266,17 @@ namespace RkSafeFlasher
                 for (ulong done = 0; done < count; )
                 {
                     ushort n = (ushort)Math.Min(128UL, count - done); int bytes = n * 512;
-                    ReadImage(e, (start + done) * 512, expected, bytes);
+                    FlashPlan.ReadImage(e, (start + done) * 512, expected, bytes);
                     dev.ReadLba(checked((uint)(e.Start + start + done)), n, actual, 15000);
                     local.TransformBlock(expected, 0, bytes, expected, 0); remote.TransformBlock(actual, 0, bytes, actual, 0);
-                    done += n; Progress(log, "READBACK", e, done, count, sw, ref last);
+                    done += n; Progress(log, progress, "READBACK", e, done, count, sw, ref last);
                 }
                 local.TransformFinalBlock(new byte[0], 0, 0); remote.TransformFinalBlock(new byte[0], 0, 0);
-                string wanted = Hex(local.Hash), got = Hex(remote.Hash);
+                string wanted = FlashPlan.Hex(local.Hash), got = FlashPlan.Hex(remote.Hash);
                 if (wanted != got) throw new IOException("FATAL: readback SHA256 mismatch: " + e.Name + " relative LBA=" + start + " expected=" + wanted + " actual=" + got);
                 log.Info("VERIFIED " + e.Name + " relative LBA=" + start + " sectors=" + count + " SHA256(padded)=" + got);
             }
         }
 
-        private static void VerifyEntry(RockusbDevice dev, Entry e, bool all, Logger log)
-        {
-            if (all || e.Sectors <= 131072 || e.Name != "rootfs") { VerifyRange(dev, e, 0, e.Sectors, log); return; }
-            log.Info("rootfs SAMPLED verification: first/last 16 MiB plus 32 evenly spaced 64 KiB chunks; use --verify-all for full coverage");
-            VerifyRange(dev, e, 0, 32768, log); VerifyRange(dev, e, e.Sectors - 32768, 32768, log);
-            ulong middle = e.Sectors - 65536;
-            for (ulong i = 1; i <= 32; i++)
-            {
-                ulong at = 32768 + (middle - 128) * i / 33;
-                VerifyRange(dev, e, at, 128, log);
-            }
-        }
-
-        private static int Main(string[] args)
-        {
-            string planPath = null, logPath = null; bool dry = false, flash = false, all = false, reboot = false;
-            Logger log = null;
-            try
-            {
-                Console.OutputEncoding = Encoding.UTF8;
-                for (int i = 0; i < args.Length; i++)
-                {
-                    if (args[i] == "--plan" && i + 1 < args.Length) planPath = Path.GetFullPath(args[++i]);
-                    else if (args[i] == "--log" && i + 1 < args.Length) logPath = Path.GetFullPath(args[++i]);
-                    else if (args[i] == "--dry-run") dry = true;
-                    else if (args[i] == "--flash") flash = true;
-                    else if (args[i] == "--verify-all") all = true;
-                    else if (args[i] == "--reboot") reboot = true;
-                    else throw new ArgumentException("Unknown/incomplete argument: " + args[i]);
-                }
-                if (planPath == null || dry == flash || (dry && reboot))
-                    throw new ArgumentException("Usage: rk_safe_flasher.exe --plan plan.json (--dry-run | --flash) [--verify-all] [--reboot] [--log path]");
-                string dir = Path.GetDirectoryName(planPath);
-                if (logPath == null) logPath = Path.Combine(dir, "flash_logs", (dry ? "dry_run_" : "flash_") + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".log");
-                log = new Logger(logPath); log.Info("Sogou E1 RK3308 safe flasher; stock IDB is NEVER writable. Log: " + logPath);
-                Dictionary<string, object> plan = LoadPlan(planPath);
-                Preflight(plan, dir, log);
-                byte[] ddr = CheckRamImage(Resolve(dir, Text(plan, "ddr", "rk3308_471_ddr_stock_v129.bin")), DdrHash);
-                byte[] plug = CheckRamImage(Resolve(dir, Text(plan, "usbplug", "rk3308_472_usbplug_nolimit.bin")), PlugHash);
-                log.Info("Stock DDR V1.29 and nolimit usbplug files exist and SHA256 match proven reference");
-                object warnings;
-                if (plan.TryGetValue("warnings", out warnings))
-                {
-                    object[] ws = warnings as object[]; if (ws == null) throw new InvalidDataException("warnings must be an array");
-                    foreach (object w in ws) { if (!(w is string)) throw new InvalidDataException("warning must be a string"); log.Info("WARNING: " + w); }
-                }
-                if (dry) { log.Info("DRY-RUN PASSED. No SetupDi enumeration, USB handles, RAM upload, reset, or eMMC writes occurred."); return 0; }
-                using (RockusbDevice dev = Connect(ddr, plug, log))
-                {
-                    foreach (Entry e in Entries) { WriteEntry(dev, e, log); VerifyEntry(dev, e, all, log); }
-                    log.Info("All planned regions written and readback verified.");
-                    if (reboot) { log.Info("Explicit --reboot: RESET_DEVICE 0xFF subcode=0"); dev.RebootExplicitly(); }
-                    else log.Info("No reset sent. Unplug USB, then power on manually. Do not unplug until this success line.");
-                }
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                if (log != null) log.Info("FATAL: " + ex.Message); else Console.Error.WriteLine("FATAL: " + ex.Message);
-                return 2;
-            }
-            finally { foreach (Entry e in Entries) e.Dispose(); if (log != null) log.Dispose(); }
-        }
     }
 }
