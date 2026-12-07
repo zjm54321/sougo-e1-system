@@ -26,9 +26,9 @@
           uiPackage = "system-ui";
           modelArtifacts = map (model: {
             inherit (model) filename;
-            source = pkgs.fetchurl { inherit (model) url; hash = model.sha256; };
+            source = pkgs.fetchurl { inherit (model) url; sha256 = model.sha256; };
           }) (builtins.fromJSON (builtins.readFile ./crates/rec-core/models.json)).models;
-          models = pkgs.runCommandNoCC "e1-models" {} (
+          models = pkgs.runCommand "e1-models" {} (
             ''mkdir -p "$out"'' + "\n" + lib.concatMapStringsSep "\n" (model:
               ''cp ${model.source} "$out/${model.filename}"''
             ) modelArtifacts
