@@ -1,0 +1,24 @@
+// WearMotion — Authentic Google Wear OS 6 / Wear OS 7 Material 3 Expressive Motion Tokens
+// Grounded in androidx.wear.compose.material3.MotionScheme.expressive() & MotionTokens.kt.
+//   - Spatial specs: overshoot spring curves for shape morphing, bounds, and position transitions.
+//   - Effects specs: critically damped curves (zero overshoot) for color, opacity, and scrim fades.
+
+export global WearMotion {
+    // Spatial durations (shape morph, thumb slide, press squish, container bounds)
+    out property <duration> fast-spatial: 180ms;
+    out property <duration> default-spatial: 280ms;
+    out property <duration> slow-spatial: 380ms;
+    out property <duration> toggle-morph: 220ms;
+
+    // Effects durations (color, alpha, scrim — no overshoot)
+    out property <duration> fast-effects: 140ms;
+    out property <duration> default-effects: 220ms;
+    out property <duration> slow-effects: 320ms;
+
+    // Material 3 Expressive easings
+    out property <easing> standard: cubic-bezier(0.2, 0.0, 0.0, 1.0);
+    out property <easing> emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1.0);
+    out property <easing> emphasized-accelerate: cubic-bezier(0.3, 0.0, 0.8, 0.15);
+    out property <easing> expressive-spring: cubic-bezier(0.34, 1.32, 0.64, 1.0);
+    out property <easing> expressive-morph: cubic-bezier(0.34, 1.25, 0.64, 1.0);
+}

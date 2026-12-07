@@ -1,0 +1,97 @@
+// WearEdgeButton — Signature Wear OS 6 / 7 Material 3 Expressive Bottom Edge Button
+// Adapted cleanly from circular watch EdgeButton to our 320x320 Squircle bottom bezel:
+// Top corners softer (18px), bottom corners contour directly along the 40px squircle bezel (34px)!
+// Includes tactile press tint + expressive spring shrink micro-interaction.
+
+import { WearPalette } from "../theme/wear_palette.slint";
+import { WearTypography } from "../theme/wear_typography.slint";
+import { WearMotion } from "../theme/wear_motion.slint";
+
+export component WearEdgeButton {
+    in property <string> text;
+    in property <image> icon;
+    in property <length> icon-size: 18px;
+    // true = Primary filled (high-emphasis CTA), false = SurfaceContainer tonal (calm telemetry/exit)
+    in property <bool> primary-style: true;
+    in property <string> secondary-accent: "";
+    callback clicked();
+
+    height: 52px;
+
+    property <length> press-inset: touch.pressed ? 2px : 0px;
+
+    box := Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        border-top-left-radius: 18px;
+        border-top-right-radius: 18px;
+        border-bottom-left-radius: 34px;
+        border-bottom-right-radius: 34px;
+        background: root.primary-style ? WearPalette.primary : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate background { duration: WearMotion.default-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-top-left-radius: box.border-top-left-radius;
+            border-top-right-radius: box.border-top-right-radius;
+            border-bottom-left-radius: box.border-bottom-left-radius;
+            border-bottom-right-radius: box.border-bottom-right-radius;
+            background: touch.pressed
+                ? (root.primary-style ? WearPalette.on-primary.with-alpha(14%) : WearPalette.on-surface.with-alpha(12%))
+                : transparent;
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            padding-left: 18px;
+            padding-right: 18px;
+
+            if root.icon.width > 0 : VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: root.icon-size;
+                    height: root.icon-size;
+                    colorize: root.primary-style ? WearPalette.on-primary : WearPalette.on-surface-variant;
+                }
+            }
+
+            if root.secondary-accent != "" : Text {
+                text: root.secondary-accent;
+                font-family: WearTypography.font-sans;
+                font-size: 14.5px;
+                font-weight: 700;
+                color: root.primary-style ? WearPalette.on-primary : WearPalette.primary;
+                vertical-alignment: center;
+            }
+
+            if root.secondary-accent != "" && root.text != "" : Text {
+                text: "·";
+                font-family: WearTypography.font-sans;
+                font-size: 14px;
+                color: root.primary-style ? WearPalette.on-primary.with-alpha(60%) : WearPalette.outline;
+                vertical-alignment: center;
+            }
+
+            if root.text != "" : Text {
+                text: root.text;
+                font-family: WearTypography.font-sans;
+                font-size: root.primary-style ? 16.5px : 14px;
+                font-weight: 700;
+                color: root.primary-style ? WearPalette.on-primary : WearPalette.on-surface;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

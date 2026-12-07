@@ -1,0 +1,44 @@
+// WearTimeText — Wear OS 6 / 7 top-bezel compact TimeText header
+
+import { WearPalette } from "../theme/wear_palette.slint";
+import { WearTypography } from "../theme/wear_typography.slint";
+
+export component WearTimeText {
+    in property <string> time-text: "14:08";
+    in property <string> trailing-text: "";
+    in property <color> trailing-color: WearPalette.primary;
+
+    width: 320px;
+    height: 24px;
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+
+        Text {
+            text: root.time-text;
+            font-family: WearTypography.font-sans;
+            font-size: 13.5px;
+            font-weight: 700;
+            color: WearPalette.on-surface;
+            vertical-alignment: center;
+        }
+
+        if root.trailing-text != "" : Text {
+            text: "·";
+            font-family: WearTypography.font-sans;
+            font-size: 13px;
+            color: WearPalette.outline;
+            vertical-alignment: center;
+        }
+
+        if root.trailing-text != "" : Text {
+            text: root.trailing-text;
+            font-family: WearTypography.font-sans;
+            font-size: 13px;
+            font-weight: 700;
+            color: root.trailing-color;
+            vertical-alignment: center;
+        }
+    }
+}

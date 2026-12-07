@@ -1,0 +1,164 @@
+// Wear OS 6 / 7 Material 3 Expressive Color Tokens (Pure #000000 OLED Dark HCT Schemes)
+// Mirrors androidx.wear.compose.material3.tokens.ColorTokens
+
+export struct WearColorScheme {
+    primary: color,
+    primary-dim: color,
+    on-primary: color,
+    primary-container: color,
+    on-primary-container: color,
+    secondary: color,
+    on-secondary: color,
+    secondary-container: color,
+    on-secondary-container: color,
+    tertiary: color,
+    on-tertiary: color,
+    tertiary-container: color,
+    on-tertiary-container: color,
+    background: color,
+    on-background: color,
+    surface-container-low: color,
+    surface-container: color,
+    surface-container-high: color,
+    on-surface: color,
+    on-surface-variant: color,
+    outline: color,
+    outline-variant: color,
+    error: color,
+    on-error: color,
+    error-container: color,
+    on-error-container: color,
+}
+
+export global WearPalette {
+    // 0 = Pixel Blue (default), 1 = Sage Green, 2 = Lavender
+    in-out property <int> palette-index: 0;
+
+    out property <WearColorScheme> scheme-blue: {
+        primary: #A8C7FA,
+        primary-dim: #8AB4F8,
+        on-primary: #062E6F,
+        primary-container: #004A77,
+        on-primary-container: #D3E3FD,
+        secondary: #C2C7CF,
+        on-secondary: #2B3138,
+        secondary-container: #273242,
+        on-secondary-container: #DEE6F2,
+        tertiary: #D6BEE4,
+        on-tertiary: #3B2948,
+        tertiary-container: #523F5F,
+        on-tertiary-container: #F2DAFF,
+        background: #000000,
+        on-background: #F1F3F8,
+        surface-container-low: #14161B,
+        surface-container: #1E2026,
+        surface-container-high: #2A2D36,
+        on-surface: #ECEEF4,
+        on-surface-variant: #A6ADBC,
+        outline: #6E7584,
+        outline-variant: #323642,
+        error: #F2B8B5,
+        on-error: #601410,
+        error-container: #7A1C19,
+        on-error-container: #FFDAD6,
+    };
+
+    out property <WearColorScheme> scheme-sage: {
+        primary: #A6DAB5,
+        primary-dim: #84C79A,
+        on-primary: #0E381E,
+        primary-container: #1C4F30,
+        on-primary-container: #C9F4D5,
+        secondary: #BCCBBA,
+        on-secondary: #253428,
+        secondary-container: #243328,
+        on-secondary-container: #D8E7D6,
+        tertiary: #A7CED8,
+        on-tertiary: #0F363E,
+        tertiary-container: #284D56,
+        on-tertiary-container: #C3EAF5,
+        background: #000000,
+        on-background: #F0F5F1,
+        surface-container-low: #131714,
+        surface-container: #1C211E,
+        surface-container-high: #282F2A,
+        on-surface: #E6ECE7,
+        on-surface-variant: #A4B0A7,
+        outline: #6E7A71,
+        outline-variant: #303932,
+        error: #F2B8B5,
+        on-error: #601410,
+        error-container: #7A1C19,
+        on-error-container: #FFDAD6,
+    };
+
+    out property <WearColorScheme> scheme-lavender: {
+        primary: #D0BCFF,
+        primary-dim: #B69DF8,
+        on-primary: #381E72,
+        primary-container: #4F378B,
+        on-primary-container: #EADDFF,
+        secondary: #CCC2DC,
+        on-secondary: #332D41,
+        secondary-container: #332B42,
+        on-secondary-container: #E8DEF8,
+        tertiary: #EFB8C8,
+        on-tertiary: #492532,
+        tertiary-container: #633B48,
+        on-tertiary-container: #FFD8E4,
+        background: #000000,
+        on-background: #F3EFF8,
+        surface-container-low: #16141B,
+        surface-container: #1F1C26,
+        surface-container-high: #2D2838,
+        on-surface: #EAE4F2,
+        on-surface-variant: #AEA7B8,
+        outline: #777082,
+        outline-variant: #373142,
+        error: #F2B8B5,
+        on-error: #601410,
+        error-container: #7A1C19,
+        on-error-container: #FFDAD6,
+    };
+
+    property <WearColorScheme> active:
+        root.palette-index == 1 ? root.scheme-sage :
+        root.palette-index == 2 ? root.scheme-lavender :
+        root.scheme-blue;
+
+    out property <color> primary: root.active.primary;
+    out property <color> primary-dim: root.active.primary-dim;
+    out property <color> on-primary: root.active.on-primary;
+    out property <color> primary-container: root.active.primary-container;
+    out property <color> on-primary-container: root.active.on-primary-container;
+    out property <color> secondary: root.active.secondary;
+    out property <color> on-secondary: root.active.on-secondary;
+    out property <color> secondary-container: root.active.secondary-container;
+    out property <color> on-secondary-container: root.active.on-secondary-container;
+    out property <color> tertiary: root.active.tertiary;
+    out property <color> on-tertiary: root.active.on-tertiary;
+    out property <color> tertiary-container: root.active.tertiary-container;
+    out property <color> on-tertiary-container: root.active.on-tertiary-container;
+    out property <color> background: root.active.background;
+    out property <color> on-background: root.active.on-background;
+    out property <color> surface-container-low: root.active.surface-container-low;
+    out property <color> surface-container: root.active.surface-container;
+    out property <color> surface-container-high: root.active.surface-container-high;
+    out property <color> on-surface: root.active.on-surface;
+    out property <color> on-surface-variant: root.active.on-surface-variant;
+    out property <color> outline: root.active.outline;
+    out property <color> outline-variant: root.active.outline-variant;
+    out property <color> error: root.active.error;
+    out property <color> on-error: root.active.on-error;
+    out property <color> error-container: root.active.error-container;
+    out property <color> on-error-container: root.active.on-error-container;
+
+    // Hardware & recording semantic colors
+    out property <color> rec-red: #FF5252;
+    out property <color> rec-red-soft: #FF8A80;
+    out property <color> rec-amber: #FFCA28;
+    out property <color> vu-green: #5CE0A0;
+    out property <color> power-red-bg: #6E1A18;
+    out property <color> power-red-badge: #B3261E;
+    out property <color> power-red-fg: #FFDAD6;
+}

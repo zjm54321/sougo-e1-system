@@ -1,0 +1,79 @@
+// WearIconToggleButton — Pixel Watch Wear OS 6 / 7 Material 3 Expressive Quick Settings Tile
+// Grounded in IconToggleButtonTokens.kt + MotionScheme.expressive():
+//   OFF = wide oval / stadium pill (border-radius: 32px, SurfaceContainer)
+//   ON  = bold rounded rectangle squircle (border-radius: 18px, Primary fill, OnPrimary icon)
+// Includes expressive overshoot spring morph + tactile pressed squish micro-interaction.
+
+import { WearPalette } from "../theme/wear_palette.slint";
+import { WearMotion } from "../theme/wear_motion.slint";
+
+export component WearIconToggleButton {
+    in-out property <bool> checked: false;
+    in property <image> icon;
+    in property <length> icon-size: 28px;
+    in property <bool> toggleable: true;
+    callback clicked();
+
+    width: 88px;
+    height: 64px;
+
+    property <length> press-inset: touch.pressed ? 2px : 0px;
+
+    tile := Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        // OFF = wide stadium pill (32px radius); ON = bold Wear OS 6/7 rounded rectangle squircle (18px)
+        border-radius: root.checked ? 18px : 32px;
+        background: root.checked ? WearPalette.primary : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate border-radius { duration: WearMotion.toggle-morph; easing: WearMotion.expressive-morph; }
+        animate background { duration: WearMotion.default-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => {
+                if root.toggleable {
+                    root.checked = !root.checked;
+                }
+                root.clicked();
+            }
+        }
+
+        // Tactile press state overlay
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: tile.border-radius;
+            background: touch.pressed
+                ? (root.checked ? WearPalette.on-primary.with-alpha(14%) : WearPalette.on-surface.with-alpha(12%))
+                : transparent;
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+        }
+
+        if root.icon.width > 0 : VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: root.icon-size;
+                    height: root.icon-size;
+                    colorize: root.checked ? WearPalette.on-primary : WearPalette.on-surface;
+                    animate colorize { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                @children
+            }
+        }
+    }
+}

@@ -1,0 +1,423 @@
+// E1 320x320 Wear OS 6 / 7 Material 3 Expressive System UI
+// Built strictly on our dedicated @wear-m3 Wear OS M3E Slint Component Library.
+// Preserves the E1ShellWindow properties/callbacks
+// while exposing live 1:1 finger-tracking gesture/drawer/motion props and screens 0..15.
+
+import { WearPalette, WearTypography, WearMotion, WearVolumeHud } from "@wear-m3";
+
+import { WatchFaceScreen } from "./screens/watchface.slint";
+import { QuickSettingsScreen } from "./screens/quick_settings.slint";
+import { AppLauncherScreen } from "./screens/app_launcher.slint";
+import { RecorderMainScreen } from "./screens/recorder_main.slint";
+import { RecorderMinimalCfgScreen } from "./screens/recorder_minimal_cfg.slint";
+import { MinimalPixelScreen } from "./screens/minimal_pixel.slint";
+import { RemoteConfigScreen } from "./screens/remote_config.slint";
+import { RemoteTrackpadScreen } from "./screens/remote_trackpad.slint";
+import { PowerMenuScreen } from "./screens/power_menu.slint";
+import { SettingsScreen } from "./screens/settings_screen.slint";
+import { LibraryScreen, RecordingSessionItem, SessionRow } from "./screens/library_screen.slint";
+import { PcAudioScreen } from "./screens/pc_audio_screen.slint";
+import {
+    NotificationsScreen, NotificationItem,
+    StatusTileScreen, ShortcutsTileScreen
+} from "./screens/tiles_and_notifs.slint";
+
+export { WearPalette, WearTypography, RecordingSessionItem, SessionRow, NotificationItem }
+
+export component E1ShellWindow inherits Window {
+    title: "E1 — Wear OS 6/7 Material 3 Expressive (320×320)";
+    width: 320px;
+    height: 320px;
+    background: #000000;
+    default-font-family: WearTypography.font-sans;
+
+    // -------------------------------------------------------------------------
+    // Core Screen & Telemetry State (15 screens; ID 8 is reserved/unused)
+    //   0 = WatchFace, 1 = QuickSettings, 2 = AppLauncher, 3 = RecorderMain,
+    //   4 = RecorderMinimalCfg, 5 = MinimalPixel, 6 = RemoteConfig,
+    //   7 = RemoteTrackpad, 9 = PowerMenu,
+    //   10 = Settings (8-section Hub + subpages), 11 = Library, 12 = PcAudio,
+    //   13 = Notifications, 14 = StatusTile, 15 = ShortcutsTile
+    // -------------------------------------------------------------------------
+    in-out property <int> active-screen: 0;
+    in-out property <int> settings-subpage: 0;
+    in-out property <int> battery-pct: 0;
+    in-out property <bool> charging: false;
+    in-out property <float> doa-angle-deg: 0.0;
+    in-out property <int> volume-pct: 0;
+    in-out property <bool> show-volume-hud: false;
+    in-out property <int> minimal-rec-state: 0;
+
+    // Runtime starts empty; Rust supplies fixtures only for explicit preview modes.
+    in-out property <bool> live-hardware: false;
+    in-out property <[SessionRow]> library-sessions;
+    in-out property <string> playing-session-id: "";
+    in-out property <string> wifi-ssid: "";
+    in-out property <string> wifi-ip: "";
+    in-out property <bool> wifi-enabled: false;
+    in-out property <bool> wifi-mac-fixed: true;
+    in-out property <bool> bt-enabled: false;
+    in-out property <bool> bt-discoverable: false;
+    in-out property <string> bt-connected-name: "";
+    in-out property <bool> bt-pair-visible: false;
+    in-out property <string> bt-pair-name: "";
+    in-out property <string> bt-pair-mac: "";
+    in-out property <string> bt-pair-passkey: "";
+    in-out property <string> usb-mode: "charge";
+    in-out property <bool> usb-adb-enabled: false;
+    in-out property <string> selected-denoiser: "off";
+    in-out property <int> rec-sample-rate: 96000;
+    in-out property <string> rec-save-tracks: "both";
+    in-out property <bool> minimal-auto-blank: true;
+    in-out property <string> ota-status-text: "尚未检查更新";
+    in-out property <float> ota-progress: 0.0;
+    in-out property <string> ota-version-text: "";
+    in-out property <string> os-version: "";
+    in-out property <string> ota-repository: "";
+    in-out property <bool> ota-checking: false;
+    in-out property <string> storage-summary: "--";
+    in-out property <string> battery-health-text: "未知";
+    in-out property <string> hour-text: "--";
+    in-out property <string> minute-text: "--";
+    in-out property <string> weekday-text: "";
+    in-out property <string> date-text: "";
+    in-out property <string> clock-text: "--:--";
+    in-out property <string> storage-hours: "--";
+    in-out property <bool> quick-wifi-on: false;
+    in-out property <bool> quick-bt-on: false;
+    in-out property <bool> quick-led-on: false;
+    in-out property <int> brightness-step: 5;
+    in-out property <string> recorder-timer: "00:00:00";
+    in-out property <string> recorder-mode-label: "";
+    in-out property <bool> recorder-recording: false;
+    in-out property <int> recorder-level-db: -60;
+    in-out property <int> recorder-marks: 0;
+    in-out property <int> recorder-vu-blocks: 0;
+    in-out property <[float]> waveform-bars;
+    in-out property <string> minimal-timer-hh: "00";
+    in-out property <string> minimal-timer-mm: "00";
+    in-out property <string> minimal-timer-ss: "00";
+    in-out property <int> minimal-battery-pct: root.battery-pct;
+    in-out property <string> minimal-audio-spec: "";
+    in-out property <string> active-denoiser-label: "";
+    in-out property <string> remote-peer-name: "";
+    in-out property <bool> remote-touching: false;
+    in-out property <bool> pc-streaming: false;
+    in-out property <int> pc-denoiser-index: 0;
+    in-out property <int> pc-level-db: -60;
+    in-out property <[float]> pc-meter-bars;
+    in-out property <[NotificationItem]> notifications;
+    in-out property <string> saved-wifi-ssid: "";
+
+    // -------------------------------------------------------------------------
+    // Live 1:1 Finger-Tracking Gesture, Drawer & Sleep/Wake Motion Properties
+    // Driven at 60 FPS by Rust motion.rs + gesture.rs; resting defaults leave
+    // static 320x320 screen previews pixel-accurate.
+    // -------------------------------------------------------------------------
+    in-out property <length> swipe-back-offset-x: 0px;
+    in-out property <float> swipe-back-scrim: 0.0;
+    in-out property <length> qs-drawer-offset-y: -320px;
+    in-out property <length> notif-drawer-offset-y: 320px;
+    in-out property <length> tile-drag-offset-x: 0px;
+    in-out property <bool> sleeping: false;
+    in-out property <float> wake-bloom: 1.0;
+
+    // Pre-rendered supersampled SDF squircle perimeter ring layers
+    in property <image> watch-ring-img;
+    in property <image> doa-ring-img;
+    in property <image> remote-ring-img;
+
+    // Callbacks wired to Rust controller
+    callback palette-changed(int);
+    callback screen-changed(int);
+    callback action(string, string);
+
+    // Smooth animated DOA angle glide helper for runtime consumers
+    animate doa-angle-deg { duration: WearMotion.default-spatial; easing: WearMotion.emphasized-decelerate; }
+
+    focus-scope := FocusScope {
+        width: 320px;
+        height: 320px;
+
+        key-pressed(ev) => {
+            if ev.text == "1" { root.active-screen = 0; root.show-volume-hud = false; root.screen-changed(0); return accept; }
+            if ev.text == "2" { root.active-screen = 1; root.show-volume-hud = false; root.screen-changed(1); return accept; }
+            if ev.text == "3" { root.active-screen = 2; root.show-volume-hud = false; root.screen-changed(2); return accept; }
+            if ev.text == "4" { root.active-screen = 3; root.show-volume-hud = false; root.screen-changed(3); return accept; }
+            if ev.text == "5" { root.active-screen = 4; root.show-volume-hud = false; root.screen-changed(4); return accept; }
+            if ev.text == "6" { root.active-screen = 5; root.show-volume-hud = false; root.screen-changed(5); return accept; }
+            if ev.text == "7" { root.active-screen = 6; root.show-volume-hud = false; root.screen-changed(6); return accept; }
+            if ev.text == "8" { root.active-screen = 7; root.show-volume-hud = false; root.screen-changed(7); return accept; }
+            if ev.text == "0" { root.active-screen = 9; root.show-volume-hud = false; root.screen-changed(9); return accept; }
+            if ev.text == "s" || ev.text == "S" { root.active-screen = 10; root.settings-subpage = 0; root.show-volume-hud = false; root.screen-changed(10); return accept; }
+            if ev.text == "l" || ev.text == "L" { root.active-screen = 11; root.show-volume-hud = false; root.screen-changed(11); return accept; }
+            if ev.text == "u" || ev.text == "U" { root.active-screen = 12; root.show-volume-hud = false; root.screen-changed(12); return accept; }
+            if ev.text == "t" || ev.text == "T" {
+                WearPalette.palette-index = mod(WearPalette.palette-index + 1, 3);
+                root.palette-changed(WearPalette.palette-index);
+                return accept;
+            }
+            if ev.text == Key.RightArrow {
+                root.active-screen = mod(root.active-screen + 1, 16);
+                if root.active-screen == 8 { root.active-screen = 9; }
+                root.show-volume-hud = false;
+                root.screen-changed(root.active-screen);
+                return accept;
+            }
+            if ev.text == Key.LeftArrow {
+                root.active-screen = mod(root.active-screen + 15, 16);
+                if root.active-screen == 8 { root.active-screen = 7; }
+                root.show-volume-hud = false;
+                root.screen-changed(root.active-screen);
+                return accept;
+            }
+            // Exclusive 5-key capture in Remote Trackpad (screen 7) blocks system Volume HUD!
+            if ev.text == Key.UpArrow && root.active-screen != 7 {
+                root.volume-pct = min(100, root.volume-pct + 5);
+                root.show-volume-hud = true;
+                return accept;
+            }
+            if ev.text == Key.DownArrow && root.active-screen != 7 {
+                root.volume-pct = max(0, root.volume-pct - 5);
+                root.show-volume-hud = true;
+                return accept;
+            }
+            if ev.text == Key.Escape {
+                root.show-volume-hud = false;
+                return accept;
+            }
+            reject
+        }
+
+        // Underlying dim scrim revealed during live 1:1 swipe-back gesture
+        if root.swipe-back-offset-x > 0px : Rectangle {
+            width: 320px;
+            height: 320px;
+            background: #000000;
+
+            WatchFaceScreen {
+                battery-pct: root.battery-pct;
+                squircle-ring-img: root.watch-ring-img;
+            }
+
+            Rectangle {
+                width: 320px;
+                height: 320px;
+                background: #000000.with-alpha(clamp(root.swipe-back-scrim, 0.0, 0.85));
+            }
+        }
+
+        // Foreground Active Screen Stage (tracks 1:1 with swipe-back / tile-drag + wake-bloom)
+        stage := Rectangle {
+            x: root.swipe-back-offset-x + root.tile-drag-offset-x;
+            y: 0px;
+            width: 320px;
+            height: 320px;
+            background: #000000;
+            opacity: root.sleeping ? 0.0 : clamp(root.wake-bloom, 0.0, 1.0);
+            clip: true;
+
+            if root.active-screen == 0 : WatchFaceScreen {
+                hour-text: root.hour-text;
+                minute-text: root.minute-text;
+                weekday-text: root.weekday-text;
+                date-text: root.date-text;
+                storage-hours: root.storage-hours;
+                battery-pct: root.battery-pct;
+                squircle-ring-img: root.watch-ring-img;
+                open-quick-settings => { root.active-screen = 1; root.screen-changed(1); }
+                open-app-launcher => { root.active-screen = 2; root.screen-changed(2); }
+                open-recorder => { root.active-screen = 3; root.screen-changed(3); }
+                cycle-palette => {
+                    WearPalette.palette-index = mod(WearPalette.palette-index + 1, 3);
+                    root.palette-changed(WearPalette.palette-index);
+                }
+            }
+
+            if root.active-screen == 1 : QuickSettingsScreen {
+                clock-text: root.clock-text;
+                wifi-on <=> root.quick-wifi-on;
+                bt-on <=> root.quick-bt-on;
+                led-on <=> root.quick-led-on;
+                brightness-step <=> root.brightness-step;
+                action(cmd, arg) => { root.action(cmd, arg); }
+                battery-pct: root.battery-pct;
+                open-settings => { root.active-screen = 10; root.settings-subpage = 0; root.screen-changed(10); }
+            }
+
+            if root.active-screen == 2 : AppLauncherScreen {
+                launch-recorder => { root.active-screen = 3; root.screen-changed(3); }
+                launch-library => { root.active-screen = 11; root.screen-changed(11); }
+                launch-remote => { root.active-screen = 6; root.screen-changed(6); }
+                launch-pc-audio => { root.active-screen = 12; root.screen-changed(12); }
+                launch-settings => { root.active-screen = 10; root.settings-subpage = 0; root.screen-changed(10); }
+            }
+
+            if root.active-screen == 3 : RecorderMainScreen {
+                mode-label: root.recorder-mode-label;
+                mark-count: root.recorder-marks;
+                is-recording: root.recorder-recording;
+                timer-text: root.recorder-timer;
+                level-db: root.recorder-level-db;
+                remaining-hours: root.storage-hours;
+                waveform-bars: root.waveform-bars;
+                doa-ring-img: root.doa-ring-img;
+                open-settings => { root.active-screen = 4; root.screen-changed(4); }
+                open-minimal => { root.active-screen = 5; root.screen-changed(5); }
+            }
+
+            if root.active-screen == 4 : RecorderMinimalCfgScreen {
+                sample-rate-idx: root.rec-sample-rate == 48000 ? 1 : root.rec-sample-rate == 16000 ? 2 : 0;
+                track-mode-idx: root.rec-save-tracks == "both" ? 2 : root.rec-save-tracks == "processed" ? 1 : 0;
+                auto-sleep-screen: root.minimal-auto-blank;
+            }
+
+            if root.active-screen == 5 : MinimalPixelScreen {
+                rec-state: root.minimal-rec-state;
+                timer-hh: root.minimal-timer-hh;
+                timer-mm: root.minimal-timer-mm;
+                timer-ss: root.minimal-timer-ss;
+                battery-pct: root.minimal-battery-pct;
+                remaining-hours: root.storage-hours;
+                mark-count: root.recorder-marks;
+                audio-spec: root.minimal-audio-spec;
+                vu-blocks: root.recorder-vu-blocks;
+                level-db: root.recorder-level-db;
+            }
+
+            if root.active-screen == 6 : RemoteConfigScreen {
+                enter-remote => { root.active-screen = 7; root.screen-changed(7); }
+            }
+
+            if root.active-screen == 7 : RemoteTrackpadScreen {
+                peer-name: root.remote-peer-name;
+                touching: root.remote-touching;
+                squircle-lock-img: root.remote-ring-img;
+                exit-remote => { root.active-screen = 6; root.screen-changed(6); }
+            }
+
+            if root.active-screen == 9 : PowerMenuScreen {
+                action-sleep => { root.action("power.sleep", ""); root.active-screen = 0; root.screen-changed(0); }
+                action-poweroff => { root.action("power.poweroff", ""); }
+                action-reboot => { root.action("power.reboot", ""); root.active-screen = 0; root.screen-changed(0); }
+                action-advanced => { root.action("mode.loader", ""); }
+            }
+
+            if root.active-screen == 10 : SettingsScreen {
+                os-version: root.os-version;
+                saved-wifi-ssid: root.saved-wifi-ssid;
+                brightness-step <=> root.brightness-step;
+                subpage <=> root.settings-subpage;
+                battery-pct: root.battery-pct;
+                live-hardware: root.live-hardware;
+                wifi-ssid: root.wifi-ssid;
+                wifi-ip: root.wifi-ip;
+                wifi-enabled <=> root.wifi-enabled;
+                wifi-mac-fixed: root.wifi-mac-fixed;
+                bt-enabled <=> root.bt-enabled;
+                bt-discoverable <=> root.bt-discoverable;
+                bt-connected-name: root.bt-connected-name;
+                bt-pair-visible <=> root.bt-pair-visible;
+                bt-pair-name: root.bt-pair-name;
+                bt-pair-mac: root.bt-pair-mac;
+                bt-pair-passkey: root.bt-pair-passkey;
+                usb-mode <=> root.usb-mode;
+                usb-adb-enabled <=> root.usb-adb-enabled;
+                selected-denoiser <=> root.selected-denoiser;
+                rec-sample-rate: root.rec-sample-rate;
+                ota-status-text: root.ota-status-text;
+                ota-progress: root.ota-progress;
+                ota-version-text: root.ota-version-text;
+                ota-checking <=> root.ota-checking;
+                storage-summary: root.storage-summary;
+                battery-health-text: root.battery-health-text;
+                action(cmd, arg) => { root.action(cmd, arg); }
+                palette-cycle => {
+                    WearPalette.palette-index = mod(WearPalette.palette-index + 1, 3);
+                    root.palette-changed(WearPalette.palette-index);
+                }
+            }
+
+            if root.active-screen == 11 : LibraryScreen {
+                library-sessions: root.library-sessions;
+                playing-session-id: root.playing-session-id;
+                action(cmd, arg) => { root.action(cmd, arg); }
+            }
+
+            if root.active-screen == 12 : PcAudioScreen {
+                streaming-active <=> root.pc-streaming;
+                denoiser-index <=> root.pc-denoiser-index;
+                level-db: root.pc-level-db;
+                meter-bars: root.pc-meter-bars;
+                squircle-ring-img: root.watch-ring-img;
+                action(cmd, arg) => { root.action(cmd, arg); }
+            }
+
+            if root.active-screen == 13 : NotificationsScreen {
+                items: root.notifications;
+                clear-all => { root.action("notif.clear_all", ""); }
+                dismiss => { root.active-screen = 0; root.screen-changed(0); }
+            }
+
+            if root.active-screen == 14 : StatusTileScreen {
+                storage-hours: root.storage-hours;
+                active-denoiser: root.active-denoiser-label;
+                battery-pct: root.battery-pct;
+                charging: root.charging;
+                open-settings => { root.active-screen = 10; root.settings-subpage = 6; root.screen-changed(10); }
+            }
+
+            if root.active-screen == 15 : ShortcutsTileScreen {
+                open-recorder => { root.active-screen = 3; root.screen-changed(3); }
+                open-minimal => { root.active-screen = 5; root.screen-changed(5); }
+                open-remote => { root.active-screen = 6; root.screen-changed(6); }
+                open-pc-audio => { root.active-screen = 12; root.screen-changed(12); }
+            }
+        }
+
+        // Live 1:1 Pull-Down Quick Settings Drawer Overlay
+        if root.qs-drawer-offset-y > -319px : Rectangle {
+            width: 320px;
+            height: 320px;
+            background: #000000.with-alpha(clamp((root.qs-drawer-offset-y + 320px) / 320px * 0.78, 0.0, 0.78));
+
+            QuickSettingsScreen {
+                clock-text: root.clock-text;
+                wifi-on <=> root.quick-wifi-on;
+                bt-on <=> root.quick-bt-on;
+                led-on <=> root.quick-led-on;
+                brightness-step <=> root.brightness-step;
+                action(cmd, arg) => { root.action(cmd, arg); }
+                y: root.qs-drawer-offset-y;
+                battery-pct: root.battery-pct;
+                open-settings => {
+                    root.qs-drawer-offset-y = -320px;
+                    root.active-screen = 10;
+                    root.settings-subpage = 0;
+                    root.screen-changed(10);
+                }
+            }
+        }
+
+        // Live 1:1 Pull-Up Notifications Drawer Overlay
+        if root.notif-drawer-offset-y < 319px : Rectangle {
+            width: 320px;
+            height: 320px;
+            background: #000000.with-alpha(clamp((320px - root.notif-drawer-offset-y) / 320px * 0.78, 0.0, 0.78));
+
+            NotificationsScreen {
+                items: root.notifications;
+                y: root.notif-drawer-offset-y;
+                clear-all => { root.action("notif.clear_all", ""); }
+                dismiss => { root.notif-drawer-offset-y = 320px; }
+            }
+        }
+
+        // Full-Screen Material 3 Expressive Volume HUD Overlay
+        WearVolumeHud {
+            volume: root.volume-pct;
+            shown: root.show-volume-hud;
+            dismiss => { root.show-volume-hud = false; }
+        }
+    }
+}

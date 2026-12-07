@@ -1,0 +1,191 @@
+// 04_recorder_main.png — Authentic Wear OS 6 / 7 Pixel Recorder + Squircle DOA Halo
+// Outer circular DOA rim adapted into our 320x320 SquirclePerimeterRing.
+// Inside: borderless tonal mode chip, bold tabular timer, pure-OLED borderless live waveform
+// with M1/M2/M3 ticks, and a signature Squircle-hugging tonal WearEdgeButton telemetry bar.
+
+import { WearPalette, WearTypography, SquirclePerimeterRing, WearEdgeButton } from "@wear-m3";
+
+export component RecorderMainScreen {
+    in property <image> doa-ring-img;
+    // 0=智能降噪 · GTCRN, 1=单人定向, 2=会议, 3=原声 8 轨, 4=双份保存
+    in-out property <int> mode-index: 0;
+    in property <bool> is-recording: false;
+    in property <string> timer-text: "00:00:00";
+    in property <int> level-db: -60;
+    in property <string> remaining-hours: "--";
+    in property <[float]> waveform-bars;
+    in property <int> mark-count: 0;
+
+    callback cycle-mode();
+    callback open-settings();
+    callback open-minimal();
+
+    in property <string> mode-label: "";
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // Signature Squircle Perimeter DOA Acoustic Halo hugging 320x320 corners
+        SquirclePerimeterRing {
+            ring-image: root.doa-ring-img;
+            show-cardinal-ticks: true;
+            show-base-path: root.doa-ring-img.width == 0;
+        }
+
+        // Borderless Wear OS 6/7 Mode Selector Tonal Pill
+        HorizontalLayout {
+            x: 0;
+            y: 28px;
+            width: 320px;
+            height: 32px;
+            alignment: center;
+
+            Rectangle {
+                height: 32px;
+                border-radius: 16px;
+                background: WearPalette.surface-container;
+
+                TouchArea {
+                    clicked => {
+                        root.mode-index = mod(root.mode-index + 1, 5);
+                        root.cycle-mode();
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 16px;
+                    spacing: 7px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.is-recording ? WearPalette.rec-red-soft : WearPalette.rec-amber;
+                        }
+                    }
+
+                    Text {
+                        text: root.mode-label;
+                        font-family: WearTypography.font-sans;
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: WearPalette.on-surface;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Bold Tabular Recording Timer
+        Text {
+            x: 0;
+            y: 68px;
+            width: 320px;
+            text: root.timer-text;
+            font-family: WearTypography.font-sans;
+            font-size: 42px;
+            font-weight: 700;
+            color: WearPalette.on-background;
+            horizontal-alignment: center;
+        }
+
+        // Borderless Pure-OLED Live Waveform + MARK Flags (ZERO gray box stroke!)
+        Rectangle {
+            x: 24px;
+            y: 126px;
+            width: 272px;
+            height: 108px;
+            background: transparent;
+
+            // M1, M2, M3 vertical guide ticks
+            if root.mark-count >= 1 : Rectangle { x: 66px; y: 24px; width: 1px; height: 74px; background: WearPalette.primary.with-alpha(30%); }
+            if root.mark-count >= 2 : Rectangle { x: 132px; y: 24px; width: 1px; height: 74px; background: WearPalette.primary.with-alpha(30%); }
+            if root.mark-count >= 3 : Rectangle { x: 196px; y: 24px; width: 1px; height: 74px; background: WearPalette.primary.with-alpha(30%); }
+
+            // Borderless tonal MARK capsules
+            if root.mark-count >= 1 : Rectangle {
+                x: 51px; y: 4px; width: 30px; height: 18px; border-radius: 9px;
+                background: WearPalette.primary-container;
+                Text { text: "M1"; font-family: WearTypography.font-sans; font-size: 10.5px; font-weight: 700; color: WearPalette.on-primary-container; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            if root.mark-count >= 2 : Rectangle {
+                x: 117px; y: 4px; width: 30px; height: 18px; border-radius: 9px;
+                background: WearPalette.primary-container;
+                Text { text: "M2"; font-family: WearTypography.font-sans; font-size: 10.5px; font-weight: 700; color: WearPalette.on-primary-container; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            if root.mark-count >= 3 : Rectangle {
+                x: 181px; y: 4px; width: 30px; height: 18px; border-radius: 9px;
+                background: WearPalette.primary-container;
+                Text { text: "M3"; font-family: WearTypography.font-sans; font-size: 10.5px; font-weight: 700; color: WearPalette.on-primary-container; horizontal-alignment: center; vertical-alignment: center; }
+            }
+
+            // Subtle horizontal zero-line directly on OLED black
+            Rectangle {
+                x: 12px;
+                y: 62px;
+                width: 248px;
+                height: 1px;
+                background: WearPalette.surface-container-high;
+            }
+
+            // High-contrast symmetric live waveform bars
+            for amp[idx] in root.waveform-bars : Rectangle {
+                property <length> bar-h: max(6px, 60px * amp);
+                x: 16px + idx * 7.2px;
+                y: 62.5px - self.bar-h / 2;
+                width: 3.8px;
+                height: self.bar-h;
+                border-radius: 1.9px;
+                background: amp < 0.28 ? WearPalette.primary-container : WearPalette.primary;
+            }
+
+            // Live red playhead vertical bar & luminous dot
+            Rectangle {
+                x: 236px;
+                y: 20px;
+                width: 2.2px;
+                height: 76px;
+                border-radius: 1.1px;
+                background: WearPalette.rec-red-soft;
+            }
+            Rectangle {
+                x: 230px;
+                y: 12px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: WearPalette.rec-red-soft.with-alpha(26%);
+
+                Rectangle {
+                    x: 3.5px;
+                    y: 3.5px;
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 3.5px;
+                    background: WearPalette.rec-red-soft;
+                }
+            }
+        }
+
+        // Signature Squircle-Hugging Tonal WearEdgeButton Telemetry Bar (tap opens settings)
+        WearEdgeButton {
+            x: 18px;
+            y: 250px;
+            width: 284px;
+            height: 48px;
+            primary-style: false;
+            secondary-accent: root.level-db + " dB";
+            text: "剩余 " + root.remaining-hours;
+            clicked => { root.open-settings(); }
+        }
+    }
+}

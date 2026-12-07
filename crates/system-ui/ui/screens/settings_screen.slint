@@ -1,0 +1,853 @@
+// 10_settings_screen.slint — Wear OS 6 / 7 Material 3 Expressive 8-Section Settings Hub & Subpages
+// Strictly composed from @wear-m3 (zero phone borders, zero iOS `>` chevrons).
+// Subpages (controlled by `settings-subpage`):
+//   0 = 8-Section Hub (scrollable Flickable)
+//   1 = WLAN
+//   2 = 蓝牙 (+ 6-digit DisplayYesNo pairing confirmation modal)
+//   3 = USB 连接 (3+1 selector: 仅充电 / 文件传输 MTP / 电脑音频 24-bit + ADB 调试 SwitchButton)
+//   4 = 录音与降噪 (Hi-Res 96k/24-bit FLAC default + 6 AI Denoisers + 关闭直录)
+//   5 = 显示与声音 (Brightness WearSlider + Palette switcher)
+//   6 = 电池与存储 (86% · 90% 保护上限 · 28.9 GB eMMC)
+//   7 = 安全与锁屏 (4-6 digit compact circular Wear OS PIN pad + auto-lock + never-lock-while-recording)
+//   8 = 系统与更新 (live OS/build metadata · OTA check + progress)
+
+import {
+    WearPalette, WearTypography, WearMotion,
+    WearTimeText, WearFilledTonalButton, WearButton,
+    WearSwitchButton, WearSlider, WearEdgeButton, WearPositionIndicator
+} from "@wear-m3";
+
+component SelectOptionPill {
+    in property <string> label;
+    in property <string> subtitle: "";
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: root.subtitle != "" ? 46px : 40px;
+
+    property <length> press-inset: touch.pressed ? 1.5px : 0px;
+
+    pill := Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        border-radius: self.height / 2;
+        background: root.selected ? WearPalette.primary-container : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate background { duration: WearMotion.default-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 14px;
+            spacing: 8px;
+            alignment: space-between;
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 1px;
+
+                Text {
+                    text: root.label;
+                    font-family: WearTypography.font-sans;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: root.selected ? WearPalette.on-primary-container : WearPalette.on-surface;
+                }
+
+                if root.subtitle != "" : Text {
+                    text: root.subtitle;
+                    font-family: WearTypography.font-sans;
+                    font-size: 10.5px;
+                    color: root.selected ? WearPalette.primary : WearPalette.on-surface-variant;
+                }
+            }
+
+            if root.selected : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: WearPalette.primary;
+
+                    Image {
+                        x: 4px;
+                        y: 4px;
+                        width: 14px;
+                        height: 14px;
+                        source: @image-url("../assets/icons/check.svg");
+                        colorize: WearPalette.on-primary;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component PinDigitKey {
+    in property <string> digit;
+    callback pressed();
+
+    width: 66px;
+    height: 44px;
+
+    property <length> press-inset: touch.pressed ? 2px : 0px;
+
+    Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        border-radius: self.height / 2;
+        background: touch.pressed ? WearPalette.primary-container : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea { clicked => { root.pressed(); } }
+
+        Text {
+            text: root.digit;
+            font-family: WearTypography.font-sans;
+            font-size: 19px;
+            font-weight: 700;
+            color: WearPalette.on-surface;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SettingsScreen {
+    // 0 = Hub, 1 = WLAN, 2 = 蓝牙, 3 = USB, 4 = 录音与降噪, 5 = 显示与声音, 6 = 电池与存储, 7 = 安全与锁屏, 8 = 系统与更新
+    in-out property <int> subpage: 0;
+    in-out property <bool> live-hardware: false;
+
+    // WLAN & Bluetooth state
+    in-out property <bool> wifi-enabled: false;
+    in-out property <string> wifi-ssid: "";
+    in property <string> saved-wifi-ssid: "";
+    in-out property <string> wifi-ip: "";
+    in-out property <bool> wifi-mac-fixed: true;
+    in-out property <bool> bt-enabled: false;
+    in-out property <bool> bt-discoverable: false;
+    in-out property <string> bt-connected-name: "";
+    in-out property <bool> bt-pair-visible: false;
+    in-out property <string> bt-pair-name: "";
+    in-out property <string> bt-pair-mac: "";
+    in-out property <string> bt-pair-passkey: "";
+
+    in-out property <string> usb-mode: "charge";
+    in-out property <bool> usb-adb-enabled: false;
+
+    in-out property <string> selected-denoiser: "off";
+    in-out property <int> rec-sample-rate: 96000;
+
+    // Display & Audio
+    in-out property <int> brightness-step: 5;
+
+    // Battery & Storage
+    in property <int> battery-pct: 0;
+    in-out property <bool> charge-limit-90: true;
+    in-out property <string> storage-summary: "--";
+    in-out property <string> battery-health-text: "未知";
+
+    // Security & Lock Screen
+    in-out property <bool> pin-pad-open: false;
+    in-out property <string> pin-entered: "";
+    in-out property <bool> auto-lock-enabled: true;
+    in-out property <bool> never-lock-recording: true;
+
+    // System & OTA
+    in property <string> os-version: "";
+    in-out property <string> ota-version-text: "";
+    in-out property <bool> ota-checking: false;
+    in-out property <float> ota-progress: 0.0;
+    in-out property <string> ota-status-text: "尚未检查更新";
+
+    callback action(string, string);
+    callback palette-cycle();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // ============================================================
+        // SUBPAGE 0: 8-SECTION WEAR OS 6/7 SETTINGS HUB
+        // ============================================================
+        if root.subpage == 0 : Rectangle {
+            width: 320px;
+            height: 320px;
+            background: transparent;
+
+            WearTimeText { x: 0; y: 10px; time-text: "设置"; }
+
+            hub-flick := Flickable {
+                x: 14px;
+                y: 36px;
+                width: 284px;
+                height: 276px;
+                content-height: 452px;
+
+                VerticalLayout {
+                    width: 284px;
+                    spacing: 7px;
+                    padding-bottom: 18px;
+
+                    WearFilledTonalButton {
+                        label: "WLAN";
+                        secondary-label: !root.wifi-enabled ? "已关闭" : root.wifi-ssid != "" ? root.wifi-ssid : "未连接";
+                        icon: @image-url("../assets/icons/wifi.svg");
+                        badge-color: WearPalette.primary-container;
+                        icon-tint: WearPalette.on-primary-container;
+                        clicked => { root.subpage = 1; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "蓝牙";
+                        secondary-label: !root.bt-enabled ? "已关闭" : root.bt-connected-name != "" ? root.bt-connected-name : "已开启 · BLE HID";
+                        icon: @image-url("../assets/icons/bluetooth.svg");
+                        badge-color: WearPalette.secondary-container;
+                        icon-tint: WearPalette.primary;
+                        clicked => { root.subpage = 2; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "USB 连接";
+                        secondary-label: root.usb-mode == "charge" ? "仅充电" : root.usb-mode == "mtp" ? "文件传输 MTP" : "电脑音频 24-bit";
+                        icon: @image-url("../assets/icons/usb.svg");
+                        badge-color: WearPalette.secondary-container;
+                        icon-tint: WearPalette.primary;
+                        clicked => { root.subpage = 3; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "录音与降噪";
+                        secondary-label: (root.rec-sample-rate == 96000 ? "Hi-Res " : "") + round(root.rec-sample-rate / 1000) + "k/24-bit FLAC";
+                        icon: @image-url("../assets/icons/mic.svg");
+                        badge-color: WearPalette.primary-container;
+                        icon-tint: WearPalette.on-primary-container;
+                        clicked => { root.subpage = 4; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "显示与声音";
+                        secondary-label: "亮度 · 配色主题";
+                        icon: @image-url("../assets/icons/sun.svg");
+                        badge-color: WearPalette.secondary-container;
+                        icon-tint: WearPalette.primary;
+                        clicked => { root.subpage = 5; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "电池与存储";
+                        secondary-label: root.battery-pct + "% · " + root.storage-summary;
+                        icon: @image-url("../assets/icons/storage.svg");
+                        badge-color: WearPalette.secondary-container;
+                        icon-tint: WearPalette.primary;
+                        clicked => { root.subpage = 6; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "安全与锁屏";
+                        secondary-label: root.auto-lock-enabled ? "PIN 已启用" : "未设密码";
+                        icon: @image-url("../assets/icons/lock.svg");
+                        badge-color: WearPalette.secondary-container;
+                        icon-tint: WearPalette.primary;
+                        clicked => { root.subpage = 7; }
+                    }
+
+                    WearFilledTonalButton {
+                        label: "系统与更新";
+                        secondary-label: root.ota-version-text;
+                        icon: @image-url("../assets/icons/system_update.svg");
+                        badge-color: WearPalette.surface-container-high;
+                        icon-tint: WearPalette.on-surface;
+                        clicked => { root.subpage = 8; }
+                    }
+                }
+            }
+
+            WearPositionIndicator {
+                x: 306px;
+                y: 82px;
+                thumb-fraction: 0.45;
+                scroll-fraction: clamp(-hub-flick.content-y / 176px, 0.0, 0.55);
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 1: WLAN
+        // ============================================================
+        if root.subpage == 1 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "WLAN"; }
+
+            VerticalLayout {
+                x: 14px; y: 44px; width: 292px; spacing: 8px;
+
+                WearSwitchButton {
+                    label: "WLAN 开关";
+                    secondary-label: !root.wifi-enabled ? "已关闭" : root.wifi-ssid != "" ? "已连接 " + root.wifi-ssid : "未连接";
+                    checked <=> root.wifi-enabled;
+                    toggled(v) => { root.action("wifi.toggle", v ? "on" : "off"); }
+                }
+
+                SelectOptionPill {
+                    label: root.wifi-ssid != "" ? root.wifi-ssid : "未连接";
+                    subtitle: !root.live-hardware ? "已连接 · 5 GHz"
+                        : root.wifi-ssid == "" ? "无活动网络"
+                        : (root.wifi-ip != "" ? root.wifi-ip + " · " : "") + (root.wifi-mac-fixed ? "固定 MAC" : "随机 MAC");
+                    selected: root.wifi-enabled && root.wifi-ssid != "";
+                    clicked => { if root.wifi-ssid != "" { root.action("wifi.connect", root.wifi-ssid); } }
+                }
+
+                SelectOptionPill {
+                    label: root.saved-wifi-ssid != "" ? root.saved-wifi-ssid : "无已保存网络";
+                    subtitle: "已保存网络";
+                    selected: false;
+                    clicked => { if root.saved-wifi-ssid != "" { root.action("wifi.connect", root.saved-wifi-ssid); } }
+                }
+            }
+
+            WearEdgeButton {
+                x: 18px; y: 256px; width: 284px; height: 48px;
+                primary-style: false;
+                text: "返回设置列表";
+                clicked => { root.subpage = 0; }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 2: 蓝牙 + 6-DIGIT DISPLAYYESNO PAIRING MODAL
+        // ============================================================
+        if root.subpage == 2 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "蓝牙"; }
+
+            VerticalLayout {
+                x: 14px; y: 44px; width: 292px; spacing: 8px;
+
+                WearSwitchButton {
+                    label: "蓝牙开关";
+                    secondary-label: root.bt-enabled ? "BLE HID + 音频" : "已关闭";
+                    checked <=> root.bt-enabled;
+                    toggled(v) => { root.action("bt.toggle", v ? "on" : "off"); }
+                }
+
+                WearSwitchButton {
+                    label: "可发现模式";
+                    secondary-label: "允许附近设备配对";
+                    checked <=> root.bt-discoverable;
+                    toggled(v) => { root.action("bt.discoverable", v ? "on" : "off"); }
+                }
+
+                WearFilledTonalButton {
+                    label: root.bt-pair-name != "" ? root.bt-pair-name : root.bt-connected-name != "" ? root.bt-connected-name : "未连接";
+                    secondary-label: !root.live-hardware || root.bt-pair-visible ? "点击验证配对码" : root.bt-connected-name != "" ? "已连接" : "等待配对";
+                    icon: @image-url("../assets/icons/bluetooth.svg");
+                    badge-color: WearPalette.primary-container;
+                    icon-tint: WearPalette.on-primary-container;
+                    clicked => { if !root.live-hardware { root.bt-pair-visible = true; } }
+                }
+            }
+
+            WearEdgeButton {
+                x: 18px; y: 256px; width: 284px; height: 48px;
+                primary-style: false;
+                text: "返回设置列表";
+                clicked => { root.subpage = 0; }
+            }
+
+            // 6-digit DisplayYesNo Bluetooth Pairing Confirmation Modal Overlay
+            if root.bt-pair-visible : Rectangle {
+                width: 320px;
+                height: 320px;
+                background: #000000.with-alpha(92%);
+
+                VerticalLayout {
+                    x: 18px;
+                    y: 36px;
+                    width: 284px;
+                    spacing: 14px;
+                    alignment: center;
+
+                    Text {
+                        text: "蓝牙配对确认";
+                        font-family: WearTypography.font-sans;
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: WearPalette.on-background;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: root.bt-pair-name != "" ? root.bt-pair-name : root.bt-pair-mac;
+                        font-family: WearTypography.font-sans;
+                        font-size: 13px;
+                        color: WearPalette.on-surface-variant;
+                        horizontal-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 62px;
+                        border-radius: 31px;
+                        background: WearPalette.surface-container;
+
+                        Text {
+                            text: root.bt-pair-passkey;
+                            font-family: WearTypography.font-sans;
+                            font-size: 32px;
+                            font-weight: 700;
+                            color: WearPalette.primary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: center;
+
+                        WearButton {
+                            width: 126px;
+                            height: 48px;
+                            tonal: true;
+                            icon: @image-url("../assets/icons/close.svg");
+                            label: "取消";
+                            clicked => {
+                                root.action("bt.pair_reject", root.bt-pair-mac);
+                                if !root.live-hardware { root.bt-pair-visible = false; }
+                            }
+                        }
+
+                        WearButton {
+                            width: 126px;
+                            height: 48px;
+                            icon: @image-url("../assets/icons/check.svg");
+                            label: "配对";
+                            clicked => {
+                                root.action("bt.pair_confirm", root.bt-pair-mac);
+                                if !root.live-hardware { root.bt-pair-visible = false; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 3: USB 连接 (3+1 Selector + ADB 调试 SwitchButton)
+        // ============================================================
+        if root.subpage == 3 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "USB 连接"; }
+
+            VerticalLayout {
+                x: 14px; y: 42px; width: 292px; spacing: 7px;
+
+                SelectOptionPill {
+                    label: "仅充电";
+                    subtitle: "关闭 USB 数据通道";
+                    selected: root.usb-mode == "charge";
+                    clicked => { root.usb-mode = "charge"; root.action("usb.mode", "charge"); }
+                }
+
+                SelectOptionPill {
+                    label: "文件传输 MTP";
+                    subtitle: "导出录音文件与离线 OTA";
+                    selected: root.usb-mode == "mtp";
+                    clicked => { root.usb-mode = "mtp"; root.action("usb.mode", "mtp"); }
+                }
+
+                SelectOptionPill {
+                    label: "电脑音频 24-bit";
+                    subtitle: "UAC2 麦克风声卡实时降噪";
+                    selected: root.usb-mode == "audio";
+                    clicked => { root.usb-mode = "audio"; root.action("usb.mode", "audio"); }
+                }
+
+                WearSwitchButton {
+                    height: 48px;
+                    label: "ADB 调试";
+                    secondary-label: "独立并行开关";
+                    checked <=> root.usb-adb-enabled;
+                    toggled(v) => { root.action("usb.adb", v ? "on" : "off"); }
+                }
+            }
+
+            WearEdgeButton {
+                x: 18px; y: 262px; width: 284px; height: 46px;
+                primary-style: false;
+                text: "返回设置列表";
+                clicked => { root.subpage = 0; }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 4: 录音与降噪 (Hi-Res 96k/24-bit FLAC + 6 AI Denoisers)
+        // ============================================================
+        if root.subpage == 4 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "录音与降噪"; trailing-text: round(root.rec-sample-rate / 1000) + "k FLAC"; }
+
+            dn-flick := Flickable {
+                x: 14px;
+                y: 38px;
+                width: 284px;
+                height: 274px;
+                content-height: 430px;
+
+                VerticalLayout {
+                    width: 284px;
+                    spacing: 7px;
+                    padding-bottom: 18px;
+
+                    SelectOptionPill {
+                        label: "关闭 · Hi-Res 直录";
+                        subtitle: "默认 96kHz / 24-bit 8轨 FLAC 无损";
+                        selected: root.selected-denoiser == "off";
+                        clicked => { root.selected-denoiser = "off"; root.action("audio.denoiser", "off"); }
+                    }
+
+                    SelectOptionPill {
+                        label: "GTCRN · 16k";
+                        subtitle: "超低延迟轻量实时人声降噪";
+                        selected: root.selected-denoiser == "gtcrn_16k";
+                        clicked => { root.selected-denoiser = "gtcrn_16k"; root.action("audio.denoiser", "gtcrn_16k"); }
+                    }
+
+                    SelectOptionPill {
+                        label: "UL-UNAS · 16k";
+                        subtitle: "会议远场低算力神经降噪";
+                        selected: root.selected-denoiser == "ul_unas_16k";
+                        clicked => { root.selected-denoiser = "ul_unas_16k"; root.action("audio.denoiser", "ul_unas_16k"); }
+                    }
+
+                    SelectOptionPill {
+                        label: "FastEnhancer-T · 48k";
+                        subtitle: "48kHz 全带宽人声增强";
+                        selected: root.selected-denoiser == "fastenhancer_t_48k";
+                        clicked => { root.selected-denoiser = "fastenhancer_t_48k"; root.action("audio.denoiser", "fastenhancer_t_48k"); }
+                    }
+
+                    SelectOptionPill {
+                        label: "FastEnhancer-B · 16k";
+                        subtitle: "强噪声环境稳健抑制";
+                        selected: root.selected-denoiser == "fastenhancer_b_16k";
+                        clicked => { root.selected-denoiser = "fastenhancer_b_16k"; root.action("audio.denoiser", "fastenhancer_b_16k"); }
+                    }
+
+                    SelectOptionPill {
+                        label: "FastEnhancer-B · 48k";
+                        subtitle: "高保真 48kHz 深度降噪";
+                        selected: root.selected-denoiser == "fastenhancer_b_48k";
+                        clicked => { root.selected-denoiser = "fastenhancer_b_48k"; root.action("audio.denoiser", "fastenhancer_b_48k"); }
+                    }
+
+                    SelectOptionPill {
+                        label: "DFN3-LL · 离线";
+                        subtitle: "DeepFilterNet3 录后离线精修";
+                        selected: root.selected-denoiser == "dfn3_ll_offline";
+                        clicked => { root.selected-denoiser = "dfn3_ll_offline"; root.action("audio.denoiser", "dfn3_ll_offline"); }
+                    }
+
+                    WearButton {
+                        tonal: true;
+                        label: "返回设置列表";
+                        clicked => { root.subpage = 0; }
+                    }
+                }
+            }
+
+            WearPositionIndicator {
+                x: 306px;
+                y: 82px;
+                thumb-fraction: 0.42;
+                scroll-fraction: clamp(-dn-flick.content-y / 156px, 0.0, 0.58);
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 5: 显示与声音
+        // ============================================================
+        if root.subpage == 5 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "显示与声音"; }
+
+            VerticalLayout {
+                x: 16px; y: 46px; width: 288px; spacing: 12px;
+
+                Text {
+                    text: "屏幕亮度";
+                    font-family: WearTypography.font-sans;
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: WearPalette.on-surface-variant;
+                }
+
+                WearSlider {
+                    value <=> root.brightness-step;
+                    max-steps: 6;
+                    lead-icon: @image-url("../assets/icons/sun.svg");
+                    changed-value(v) => { root.action("display.brightness", v); }
+                }
+
+                WearFilledTonalButton {
+                    label: "系统配色主题";
+                    secondary-label: WearPalette.palette-index == 1 ? "森雾绿" : WearPalette.palette-index == 2 ? "薰衣草" : "像素蓝";
+                    trailing-value: "切换";
+                    clicked => { root.palette-cycle(); }
+                }
+            }
+
+            WearEdgeButton {
+                x: 18px; y: 256px; width: 284px; height: 48px;
+                primary-style: false;
+                text: "返回设置列表";
+                clicked => { root.subpage = 0; }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 6: 电池与存储
+        // ============================================================
+        if root.subpage == 6 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "电池与存储"; }
+
+            VerticalLayout {
+                x: 14px; y: 44px; width: 292px; spacing: 9px;
+
+                WearFilledTonalButton {
+                    label: "当前电量";
+                    secondary-label: root.battery-health-text;
+                    trailing-value: root.battery-pct + "%";
+                    icon: @image-url("../assets/icons/bolt.svg");
+                    badge-color: WearPalette.primary-container;
+                    icon-tint: WearPalette.on-primary-container;
+                }
+
+                WearSwitchButton {
+                    label: "90% 充电保护";
+                    secondary-label: "延长电芯循环寿命";
+                    checked <=> root.charge-limit-90;
+                    toggled(v) => { root.action("battery.limit90", v ? "on" : "off"); }
+                }
+
+                WearFilledTonalButton {
+                    label: "板载存储";
+                    secondary-label: root.storage-summary;
+                    trailing-value: "18.4h";
+                    icon: @image-url("../assets/icons/storage.svg");
+                    badge-color: WearPalette.secondary-container;
+                    icon-tint: WearPalette.primary;
+                }
+            }
+
+            WearEdgeButton {
+                x: 18px; y: 256px; width: 284px; height: 48px;
+                primary-style: false;
+                text: "返回设置列表";
+                clicked => { root.subpage = 0; }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 7: 安全与锁屏 (Compact Circular Wear OS 4-6 Digit PIN Pad)
+        // ============================================================
+        if root.subpage == 7 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+
+            if !root.pin-pad-open : Rectangle {
+                width: 320px; height: 320px; background: transparent;
+                WearTimeText { x: 0; y: 10px; time-text: "安全与锁屏"; }
+
+                VerticalLayout {
+                    x: 14px; y: 44px; width: 292px; spacing: 9px;
+
+                    WearFilledTonalButton {
+                        label: "设置 4–6 位 PIN";
+                        secondary-label: "开机与息屏后验证";
+                        icon: @image-url("../assets/icons/lock.svg");
+                        badge-color: WearPalette.primary-container;
+                        icon-tint: WearPalette.on-primary-container;
+                        clicked => { root.pin-entered = ""; root.pin-pad-open = true; }
+                    }
+
+                    WearSwitchButton {
+                        label: "息屏自动锁定";
+                        checked <=> root.auto-lock-enabled;
+                        toggled(v) => { root.action("security.auto_lock", v ? "on" : "off"); }
+                    }
+
+                    WearSwitchButton {
+                        label: "录音时永不锁屏";
+                        secondary-label: "防止误锁打断标记";
+                        checked <=> root.never-lock-recording;
+                        toggled(v) => { root.action("security.never_lock_rec", v ? "on" : "off"); }
+                    }
+                }
+
+                WearEdgeButton {
+                    x: 18px; y: 256px; width: 284px; height: 48px;
+                    primary-style: false;
+                    text: "返回设置列表";
+                    clicked => { root.subpage = 0; }
+                }
+            }
+
+            // Compact Wear OS Circular/Pill 4-6 Digit PIN Pad
+            if root.pin-pad-open : Rectangle {
+                width: 320px; height: 320px; background: WearPalette.background;
+
+                Text {
+                    x: 0; y: 12px; width: 320px;
+                    text: root.pin-entered == "" ? "输入 4–6 位 PIN" : root.pin-entered;
+                    font-family: WearTypography.font-sans;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: root.pin-entered == "" ? WearPalette.on-surface-variant : WearPalette.primary;
+                    horizontal-alignment: center;
+                }
+
+                VerticalLayout {
+                    x: 42px;
+                    y: 44px;
+                    width: 236px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 19px; alignment: center;
+                        PinDigitKey { digit: "1"; pressed => { root.pin-entered += "1"; } }
+                        PinDigitKey { digit: "2"; pressed => { root.pin-entered += "2"; } }
+                        PinDigitKey { digit: "3"; pressed => { root.pin-entered += "3"; } }
+                    }
+                    HorizontalLayout {
+                        spacing: 19px; alignment: center;
+                        PinDigitKey { digit: "4"; pressed => { root.pin-entered += "4"; } }
+                        PinDigitKey { digit: "5"; pressed => { root.pin-entered += "5"; } }
+                        PinDigitKey { digit: "6"; pressed => { root.pin-entered += "6"; } }
+                    }
+                    HorizontalLayout {
+                        spacing: 19px; alignment: center;
+                        PinDigitKey { digit: "7"; pressed => { root.pin-entered += "7"; } }
+                        PinDigitKey { digit: "8"; pressed => { root.pin-entered += "8"; } }
+                        PinDigitKey { digit: "9"; pressed => { root.pin-entered += "9"; } }
+                    }
+                    HorizontalLayout {
+                        spacing: 19px; alignment: center;
+                        Rectangle {
+                            width: 66px; height: 44px; border-radius: 22px;
+                            background: WearPalette.surface-container-high;
+                            TouchArea { clicked => { root.pin-entered = ""; root.pin-pad-open = false; } }
+                            Image { x: 23px; y: 12px; width: 20px; height: 20px; source: @image-url("../assets/icons/close.svg"); colorize: WearPalette.on-surface; }
+                        }
+                        PinDigitKey { digit: "0"; pressed => { root.pin-entered += "0"; } }
+                        Rectangle {
+                            width: 66px; height: 44px; border-radius: 22px;
+                            background: WearPalette.primary;
+                            TouchArea {
+                                clicked => {
+                                    root.action("security.pin_submit", root.pin-entered);
+                                    root.pin-pad-open = false;
+                                }
+                            }
+                            Image { x: 23px; y: 12px; width: 20px; height: 20px; source: @image-url("../assets/icons/check.svg"); colorize: WearPalette.on-primary; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ============================================================
+        // SUBPAGE 8: 系统与更新 (live OS/build metadata · OTA)
+        // ============================================================
+        if root.subpage == 8 : Rectangle {
+            width: 320px; height: 320px; background: transparent;
+            WearTimeText { x: 0; y: 10px; time-text: "系统与更新"; }
+
+            VerticalLayout {
+                x: 14px; y: 44px; width: 292px; spacing: 9px;
+
+                WearFilledTonalButton {
+                    label: root.os-version;
+                    secondary-label: "版本号 " + root.ota-version-text;
+                    icon: @image-url("../assets/icons/system_update.svg");
+                    badge-color: WearPalette.primary-container;
+                    icon-tint: WearPalette.on-primary-container;
+                }
+
+                // Borderless OTA Status & Progress Capsule
+                Rectangle {
+                    height: 66px;
+                    border-radius: 24px;
+                    background: WearPalette.surface-container;
+
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: root.ota-checking ? "正在检查更新..." : root.ota-status-text;
+                                font-family: WearTypography.font-sans;
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: WearPalette.on-surface;
+                            }
+                            if root.ota-progress > 0.0 : Text {
+                                text: round(root.ota-progress * 100) + "%";
+                                font-family: WearTypography.font-sans;
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: WearPalette.primary;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: WearPalette.surface-container-high;
+                            clip: true;
+
+                            Rectangle {
+                                x: 0;
+                                width: parent.width * clamp(root.ota-progress, 0.0, 1.0);
+                                height: 8px;
+                                border-radius: 4px;
+                                background: WearPalette.primary;
+                                animate width { duration: WearMotion.default-spatial; easing: WearMotion.emphasized-decelerate; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            WearEdgeButton {
+                x: 10px; y: 254px; width: 300px; height: 54px;
+                primary-style: true;
+                text: root.ota-checking ? "检查中..." : "检查 OTA 更新";
+                clicked => {
+                    root.ota-checking = true;
+                    root.action("ota.check", root.ota-version-text);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,56 @@
+// SquirclePerimeterRing — E1 Square-Watch Adaptation of Wear OS Circular Outer Rim
+// Hugs the 320x320 bezel (inset 7.5px, rx 40px) with sub-pixel anti-aliased SDF OLED glow.
+
+import { WearPalette } from "../theme/wear_palette.slint";
+
+export component SquirclePerimeterRing {
+    in property <image> ring-image;
+    in property <bool> show-cardinal-ticks: false;
+    in property <color> track-color: #1A1D24;
+    in property <length> stroke-width: 5px;
+    in property <bool> show-base-path: false;
+
+    width: 320px;
+    height: 320px;
+
+    if root.show-base-path : Path {
+        width: 320px;
+        height: 320px;
+        viewbox-width: 320;
+        viewbox-height: 320;
+        fill: transparent;
+        stroke: root.track-color;
+        stroke-width: root.stroke-width;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+
+        MoveTo { x: 160; y: 7.5; }
+        LineTo { x: 272.5; y: 7.5; }
+        ArcTo { x: 312.5; y: 47.5; radius-x: 40; radius-y: 40; sweep: true; }
+        LineTo { x: 312.5; y: 272.5; }
+        ArcTo { x: 272.5; y: 312.5; radius-x: 40; radius-y: 40; sweep: true; }
+        LineTo { x: 47.5; y: 312.5; }
+        ArcTo { x: 7.5; y: 272.5; radius-x: 40; radius-y: 40; sweep: true; }
+        LineTo { x: 7.5; y: 47.5; }
+        ArcTo { x: 47.5; y: 7.5; radius-x: 40; radius-y: 40; sweep: true; }
+        Close {}
+    }
+
+    if root.ring-image.width > 0 : Image {
+        width: 320px;
+        height: 320px;
+        source: root.ring-image;
+        image-fit: fill;
+    }
+
+    if root.show-cardinal-ticks : Rectangle {
+        width: 320px;
+        height: 320px;
+        background: transparent;
+
+        Rectangle { x: 159px; y: 15px; width: 2px; height: 5px; border-radius: 1px; background: WearPalette.outline.with-alpha(45%); }
+        Rectangle { x: 159px; y: 300px; width: 2px; height: 5px; border-radius: 1px; background: WearPalette.outline.with-alpha(45%); }
+        Rectangle { x: 15px; y: 159px; width: 5px; height: 2px; border-radius: 1px; background: WearPalette.outline.with-alpha(45%); }
+        Rectangle { x: 300px; y: 159px; width: 5px; height: 2px; border-radius: 1px; background: WearPalette.outline.with-alpha(45%); }
+    }
+}

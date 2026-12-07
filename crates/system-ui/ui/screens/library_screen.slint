@@ -1,0 +1,268 @@
+// 11_library_screen.slint — Wear OS 6 / 7 Material 3 Expressive Recordings Library (录音库)
+// Newest-first borderless Session cards (title, duration, Hi-Res 96k / FLAC badge, MARK count)
+// + live playback toggle + borderless Wear OS delete confirmation modal.
+
+import {
+    WearPalette, WearTypography, WearMotion,
+    WearTimeText, WearButton, WearPositionIndicator
+} from "@wear-m3";
+
+export struct RecordingSessionItem {
+    id: string,
+    title: string,
+    duration: string,
+    format-badge: string,
+    marks: int,
+}
+
+export struct SessionRow {
+    id: string,
+    title: string,
+    duration: string,
+    badge: string,
+    marks: int,
+}
+
+component SessionCard {
+    in property <SessionRow> item;
+    in property <bool> playing: false;
+    callback toggle-play();
+    callback request-delete();
+
+    height: 68px;
+
+    property <length> press-inset: touch.pressed ? 1.5px : 0px;
+
+    Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        border-radius: 26px;
+        background: root.playing ? WearPalette.primary-container : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate background { duration: WearMotion.default-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea { clicked => { root.toggle-play(); } }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+            alignment: stretch;
+
+            // Play / Pause circular icon button
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 20px;
+                    background: root.playing ? WearPalette.primary : WearPalette.surface-container-high;
+
+                    Image {
+                        x: 11px;
+                        y: 11px;
+                        width: 18px;
+                        height: 18px;
+                        source: root.playing ? @image-url("../assets/icons/pause.svg") : @image-url("../assets/icons/play.svg");
+                        colorize: root.playing ? WearPalette.on-primary : WearPalette.primary;
+                    }
+                }
+            }
+
+            // Session metadata
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 4px;
+
+                Text {
+                    text: root.item.title;
+                    font-family: WearTypography.font-sans;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: root.playing ? WearPalette.on-primary-container : WearPalette.on-surface;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: root.item.duration;
+                        font-family: WearTypography.font-sans;
+                        font-size: 11px;
+                        color: root.playing ? WearPalette.on-primary-container.with-alpha(85%) : WearPalette.on-surface-variant;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 17px;
+                        border-radius: 8.5px;
+                        background: root.playing ? WearPalette.primary.with-alpha(25%) : WearPalette.secondary-container;
+
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 6px;
+                            Text {
+                                text: root.item.badge;
+                                font-family: WearTypography.font-sans;
+                                font-size: 9.5px;
+                                font-weight: 700;
+                                color: WearPalette.primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.item.marks > 0 : Text {
+                        text: "M×" + root.item.marks;
+                        font-family: WearTypography.font-sans;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        color: WearPalette.rec-amber;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Delete button
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 16px;
+                    background: del-touch.pressed ? WearPalette.error-container : transparent;
+                    del-touch := TouchArea { clicked => { root.request-delete(); } }
+                    Image {
+                        x: 7px;
+                        y: 7px;
+                        width: 18px;
+                        height: 18px;
+                        source: @image-url("../assets/icons/trash.svg");
+                        colorize: WearPalette.on-surface-variant;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component LibraryScreen {
+    in-out property <[SessionRow]> library-sessions;
+    in-out property <string> playing-session-id: "";
+    property <[SessionRow]> sessions: root.library-sessions;
+    in-out property <string> pending-delete-id: "";
+    in-out property <string> pending-delete-title: "";
+
+    callback action(string, string);
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        WearTimeText {
+            x: 0;
+            y: 10px;
+            time-text: "录音库";
+            trailing-text: root.sessions.length + " 条";
+        }
+
+        lib-flick := Flickable {
+            x: 14px;
+            y: 38px;
+            width: 284px;
+            height: 274px;
+            content-height: max(274px, root.sessions.length * 76px + 18px);
+
+            VerticalLayout {
+                width: 284px;
+                spacing: 8px;
+                padding-bottom: 18px;
+
+                for s in root.sessions : SessionCard {
+                    item: s;
+                    playing: root.playing-session-id == s.id;
+                    toggle-play => {
+                        root.action(root.playing-session-id == s.id ? "library.pause" : "library.play", s.id);
+                    }
+                    request-delete => {
+                        root.pending-delete-id = s.id;
+                        root.pending-delete-title = s.title;
+                    }
+                }
+            }
+        }
+
+        WearPositionIndicator {
+            x: 306px;
+            y: 82px;
+            thumb-fraction: 0.5;
+            scroll-fraction: clamp(-lib-flick.content-y / 140px, 0.0, 0.5);
+        }
+
+        // Borderless Wear OS Delete Confirmation Modal
+        if root.pending-delete-id != "" : Rectangle {
+            width: 320px;
+            height: 320px;
+            background: #000000.with-alpha(92%);
+
+            VerticalLayout {
+                x: 20px;
+                y: 66px;
+                width: 280px;
+                spacing: 14px;
+                alignment: center;
+
+                Text {
+                    text: "删除该录音？";
+                    font-family: WearTypography.font-sans;
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: WearPalette.on-background;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.pending-delete-title;
+                    font-family: WearTypography.font-sans;
+                    font-size: 13px;
+                    color: WearPalette.on-surface-variant;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: center;
+
+                    WearButton {
+                        width: 124px;
+                        height: 48px;
+                        tonal: true;
+                        label: "取消";
+                        clicked => { root.pending-delete-id = ""; }
+                    }
+
+                    WearButton {
+                        width: 124px;
+                        height: 48px;
+                        destructive: true;
+                        label: "删除";
+                        clicked => {
+                            root.action("library.delete", root.pending-delete-id);
+                            root.pending-delete-id = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

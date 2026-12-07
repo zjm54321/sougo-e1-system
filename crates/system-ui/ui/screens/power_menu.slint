@@ -1,0 +1,147 @@
+// 10_power_menu.png — 2x2 Material 3 Expressive Power Menu (Preserved User-Approved Design)
+// Migrated cleanly onto @wear-m3 tokens. ZERO title!
+
+import { WearPalette, WearTypography } from "@wear-m3";
+import { IconMoon, IconPower, IconRestart, IconTune } from "../components/wear_icons.slint";
+
+component PowerTile {
+    in property <string> label;
+    in property <color> card-bg;
+    in property <color> badge-bg;
+    in property <color> label-color: WearPalette.on-background;
+    callback clicked();
+
+    width: 142px;
+    height: 142px;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 30px;
+        background: root.card-bg;
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 30px;
+            background: touch.pressed ? root.label-color.with-alpha(10%) : transparent;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 28px;
+                    background: root.badge-bg;
+
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            @children
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.label;
+                font-family: WearTypography.font-sans;
+                font-size: 19px;
+                font-weight: 700;
+                color: root.label-color;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component PowerMenuScreen {
+    callback action-sleep();
+    callback action-poweroff();
+    callback action-reboot();
+    callback action-advanced();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        VerticalLayout {
+            x: 12px;
+            y: 12px;
+            width: 296px;
+            height: 296px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                PowerTile {
+                    label: "休眠";
+                    card-bg: WearPalette.surface-container;
+                    badge-bg: WearPalette.primary-container;
+                    clicked => { root.action-sleep(); }
+
+                    IconMoon {
+                        size: 26px;
+                        icon-color: WearPalette.on-primary-container;
+                    }
+                }
+
+                PowerTile {
+                    label: "关机";
+                    card-bg: WearPalette.power-red-bg;
+                    badge-bg: WearPalette.power-red-badge;
+                    label-color: WearPalette.power-red-fg;
+                    clicked => { root.action-poweroff(); }
+
+                    IconPower {
+                        size: 26px;
+                        icon-color: WearPalette.power-red-fg;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                PowerTile {
+                    label: "重启";
+                    card-bg: WearPalette.surface-container;
+                    badge-bg: WearPalette.primary-container;
+                    clicked => { root.action-reboot(); }
+
+                    IconRestart {
+                        size: 26px;
+                        icon-color: WearPalette.on-primary-container;
+                    }
+                }
+
+                PowerTile {
+                    label: "高级";
+                    card-bg: WearPalette.surface-container;
+                    badge-bg: WearPalette.primary-container;
+                    clicked => { root.action-advanced(); }
+
+                    IconTune {
+                        size: 26px;
+                        icon-color: WearPalette.on-primary-container;
+                    }
+                }
+            }
+        }
+    }
+}

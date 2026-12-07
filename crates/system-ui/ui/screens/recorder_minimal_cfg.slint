@@ -1,0 +1,111 @@
+// 05_recorder_minimal_cfg.png — Authentic Wear OS 6 / 7 Settings List (Recorder & Minimal Defaults)
+// ZERO bordered phone-style boxes! Built purely with borderless Wear OS 6/7 pills:
+// ListHeader + WearSegmentedPills + WearFilledTonalButton + WearSwitchButton.
+
+import { WearPalette, WearTypography, WearSegmentedPills, WearFilledTonalButton, WearSwitchButton } from "@wear-m3";
+
+export component RecorderMinimalCfgScreen {
+    // 0 = 96k, 1 = 48k, 2 = 16k
+    in-out property <int> sample-rate-idx: 0;
+    // 0 = 8轨原声, 1 = 降噪, 2 = 双份
+    in-out property <int> track-mode-idx: 0;
+    in-out property <bool> auto-sleep-screen: true;
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // Authentic Wear OS 6/7 ListHeader
+        Text {
+            x: 0;
+            y: 10px;
+            width: 320px;
+            text: "录音设置";
+            font-family: WearTypography.font-sans;
+            font-size: 16px;
+            font-weight: 700;
+            color: WearPalette.on-background;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            x: 0;
+            y: 32px;
+            width: 320px;
+            text: "同步极简模式默认参数";
+            font-family: WearTypography.font-sans;
+            font-size: 11px;
+            font-weight: 700;
+            color: WearPalette.primary;
+            horizontal-alignment: center;
+        }
+
+        // Section 1: 采样率 (borderless connected WearSegmentedPills)
+        Text {
+            x: 20px;
+            y: 54px;
+            text: "采样率";
+            font-family: WearTypography.font-sans;
+            font-size: 11.5px;
+            font-weight: 700;
+            color: WearPalette.on-surface-variant;
+        }
+
+        WearSegmentedPills {
+            x: 14px;
+            y: 72px;
+            width: 292px;
+            height: 38px;
+            opt0: "96k";
+            opt1: "48k";
+            opt2: "16k";
+            selected-index <=> root.sample-rate-idx;
+        }
+
+        // Row 2: 录音格式 (borderless WearFilledTonalButton stadium pill, ZERO chevron)
+        WearFilledTonalButton {
+            x: 14px;
+            y: 120px;
+            width: 292px;
+            height: 44px;
+            label: "录音格式";
+            trailing-value: "FLAC 无损分段";
+        }
+
+        // Section 3: 保存轨数 (borderless connected WearSegmentedPills)
+        Text {
+            x: 20px;
+            y: 174px;
+            text: "保存轨数";
+            font-family: WearTypography.font-sans;
+            font-size: 11.5px;
+            font-weight: 700;
+            color: WearPalette.on-surface-variant;
+        }
+
+        WearSegmentedPills {
+            x: 14px;
+            y: 192px;
+            width: 292px;
+            height: 38px;
+            opt0: "8轨原声";
+            opt1: "降噪";
+            opt2: "双份";
+            selected-index <=> root.track-mode-idx;
+        }
+
+        // Row 4: Authentic Wear OS 6/7 SwitchButton (PrimaryContainer pill when ON!)
+        WearSwitchButton {
+            x: 14px;
+            y: 244px;
+            width: 292px;
+            height: 50px;
+            label: "极简自动息屏";
+            checked <=> root.auto-sleep-screen;
+        }
+    }
+}

@@ -1,0 +1,179 @@
+// WearButton & WearFilledTonalButton — Authentic Wear OS 6 / 7 Borderless Stadium Buttons
+// Grounded directly in FilledTonalButtonTokens.kt + MotionScheme.expressive():
+//   - Borderless stadium shape (CornerLarge / height / 2)
+//   - Vibrant circular icon medallion on left
+//   - ZERO iOS-style `>` chevrons, ZERO 1px phone borders!
+//   - Tactile spring press squish + crisp state tint.
+
+import { WearPalette } from "../theme/wear_palette.slint";
+import { WearTypography } from "../theme/wear_typography.slint";
+import { WearMotion } from "../theme/wear_motion.slint";
+
+export component WearButton {
+    in property <string> label;
+    in property <string> secondary-label: "";
+    in property <image> icon;
+    in property <bool> tonal: false;
+    in property <bool> destructive: false;
+    callback clicked();
+
+    height: 46px;
+
+    property <length> press-inset: touch.pressed ? 1.5px : 0px;
+
+    pill := Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        border-radius: self.height / 2;
+        background: root.destructive ? WearPalette.error-container
+            : (root.tonal ? WearPalette.secondary-container : WearPalette.primary);
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: pill.border-radius;
+            background: touch.pressed ? WearPalette.on-surface.with-alpha(14%) : transparent;
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+
+            if root.icon.width > 0 : VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: 18px;
+                    height: 18px;
+                    colorize: root.destructive ? WearPalette.on-error-container
+                        : (root.tonal ? WearPalette.on-secondary-container : WearPalette.on-primary);
+                }
+            }
+
+            Text {
+                text: root.label;
+                font-family: WearTypography.font-sans;
+                font-size: 14.5px;
+                font-weight: 700;
+                color: root.destructive ? WearPalette.on-error-container
+                    : (root.tonal ? WearPalette.on-secondary-container : WearPalette.on-primary);
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component WearFilledTonalButton {
+    in property <string> label;
+    in property <string> secondary-label: "";
+    in property <string> trailing-value: "";
+    in property <image> icon;
+    in property <bool> emphasized: false;
+    in property <length> horizontal-inset: 0px;
+    in property <color> badge-color: WearPalette.surface-container-high;
+    in property <color> icon-tint: WearPalette.primary;
+    callback clicked();
+
+    height: 48px;
+
+    property <length> press-inset: touch.pressed ? 1.5px : 0px;
+
+    pill := Rectangle {
+        x: root.horizontal-inset + root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * (root.horizontal-inset + root.press-inset);
+        height: parent.height - 2 * root.press-inset;
+        border-radius: self.height / 2;
+        background: root.emphasized ? WearPalette.surface-container-high : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+        animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: pill.border-radius;
+            background: touch.pressed ? WearPalette.on-surface.with-alpha(12%) : transparent;
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+        }
+
+        HorizontalLayout {
+            padding-left: root.icon.width > 0 ? 8px : 16px;
+            padding-right: 16px;
+            spacing: 12px;
+            alignment: stretch;
+
+            if root.icon.width > 0 : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 17px;
+                    background: root.badge-color;
+
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            Image {
+                                source: root.icon;
+                                width: 19px;
+                                height: 19px;
+                                colorize: root.icon-tint;
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 1px;
+
+                Text {
+                    text: root.label;
+                    font-family: WearTypography.font-sans;
+                    font-size: 15.5px;
+                    font-weight: 700;
+                    color: WearPalette.on-surface;
+                }
+
+                if root.secondary-label != "" : Text {
+                    text: root.secondary-label;
+                    font-family: WearTypography.font-sans;
+                    font-size: 11px;
+                    color: WearPalette.on-surface-variant;
+                    overflow: elide;
+                }
+            }
+
+            if root.trailing-value != "" : VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.trailing-value;
+                    font-family: WearTypography.font-sans;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: WearPalette.primary;
+                }
+            }
+        }
+    }
+}

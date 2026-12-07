@@ -1,0 +1,194 @@
+// 08_remote_trackpad.png — Authentic Wear OS 6 / 7 Exclusive 5-Key Trackpad Mode
+// Seamless OLED dot-matrix touch canvas filling directly inside the Squircle lock perimeter
+// (ZERO inner gray rectangular border box!), crisp borderless top status pill,
+// responsive M3E cursor ripple, and Squircle-hugging bottom tonal WearEdgeButton ("双击电源键退出").
+
+import { WearPalette, WearTypography, SquirclePerimeterRing, WearEdgeButton } from "@wear-m3";
+
+export component RemoteTrackpadScreen {
+    in property <image> squircle-lock-img;
+    in property <string> peer-name: "";
+    in-out property <length> cursor-x: 174px;
+    in-out property <length> cursor-y: 146px;
+    in-out property <bool> touching: false;
+
+    callback exit-remote();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // Subtle Squircle Perimeter Lock Frame signifying 5 physical keys exclusively captured
+        SquirclePerimeterRing {
+            ring-image: root.squircle-lock-img;
+            show-base-path: root.squircle-lock-img.width == 0;
+        }
+
+        // Seamless Full-Interior OLED Dot-Matrix Touch Canvas (zero inner box stroke!)
+        Rectangle {
+            x: 16px;
+            y: 16px;
+            width: 288px;
+            height: 288px;
+            border-radius: 34px;
+            background: transparent;
+            clip: true;
+
+            // Subtle precision OLED dot-grid matrix (9 rows x 10 cols)
+            for row in 9 : Rectangle {
+                x: 0;
+                y: 44px + row * 22px;
+                width: 288px;
+                height: 3px;
+                background: transparent;
+
+                for col in 10 : Rectangle {
+                    x: 24px + col * 26px;
+                    y: 0;
+                    width: 2.5px;
+                    height: 2.5px;
+                    border-radius: 1.25px;
+                    background: WearPalette.outline.with-alpha(30%);
+                }
+            }
+
+            // Slim right-edge Wear OS scroll gesture bar
+            Rectangle {
+                x: 274px;
+                y: 86px;
+                width: 3.5px;
+                height: 112px;
+                border-radius: 1.75px;
+                background: WearPalette.surface-container-high;
+            }
+
+            // Interactive touchpad pointer tracking across entire canvas
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed) {
+                        root.touching = true;
+                        root.cursor-x = clamp(self.mouse-x + 16px, 40px, 276px);
+                        root.cursor-y = clamp(self.mouse-y + 16px, 60px, 224px);
+                    }
+                }
+            }
+        }
+
+        // Expressive Concentric M3E Cursor Ripple Indicator floating freely on OLED dot matrix
+        if root.touching : Rectangle {
+            x: root.cursor-x - 38px;
+            y: root.cursor-y - 38px;
+            width: 76px;
+            height: 76px;
+            border-radius: 38px;
+            background: WearPalette.primary.with-alpha(9%);
+
+            Rectangle {
+                x: 17px;
+                y: 17px;
+                width: 42px;
+                height: 42px;
+                border-radius: 21px;
+                background: WearPalette.primary.with-alpha(20%);
+
+                Rectangle {
+                    x: 14px;
+                    y: 14px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: WearPalette.primary;
+                }
+            }
+        }
+
+        // Borderless Top BLE Connection + 5-Key Exclusive Pill
+        HorizontalLayout {
+            x: 0;
+            y: 22px;
+            width: 320px;
+            height: 30px;
+            alignment: center;
+
+            Rectangle {
+                height: 30px;
+                border-radius: 15px;
+                background: WearPalette.surface-container;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 13px;
+                    spacing: 6px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            source: @image-url("../assets/icons/bluetooth.svg");
+                            colorize: WearPalette.primary;
+                        }
+                    }
+
+                    Text {
+                        text: root.peer-name;
+                        font-family: WearTypography.font-sans;
+                        font-size: 12px;
+                        font-weight: 700;
+                        color: WearPalette.on-surface;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "·";
+                        font-family: WearTypography.font-sans;
+                        font-size: 12px;
+                        color: WearPalette.outline;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "5键独占";
+                        font-family: WearTypography.font-sans;
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        color: WearPalette.primary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Subtle Floating Tap Gesture Hint above bottom edge button
+        Text {
+            x: 0;
+            y: 230px;
+            width: 320px;
+            text: "轻点 左键  ·  双指 右键  ·  右侧 滚轮";
+            font-family: WearTypography.font-sans;
+            font-size: 11px;
+            color: WearPalette.on-surface-variant.with-alpha(75%);
+            horizontal-alignment: center;
+        }
+
+        // Subtle Squircle-Hugging Bottom Tonal WearEdgeButton Exit Pill
+        WearEdgeButton {
+            x: 18px;
+            y: 254px;
+            width: 284px;
+            height: 44px;
+            primary-style: false;
+            icon: @image-url("../assets/icons/power.svg");
+            icon-size: 14px;
+            text: "双击电源键退出";
+            clicked => { root.exit-remote(); }
+        }
+    }
+}

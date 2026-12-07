@@ -1,0 +1,324 @@
+// 13 = NotificationsScreen (also mounted in live pull-up drawer),
+// 14 = StatusTileScreen, 15 = ShortcutsTileScreen
+// All composed strictly from @wear-m3 (zero phone borders, zero iOS chevrons).
+
+import {
+    WearPalette, WearTypography, WearMotion,
+    WearTimeText, WearEdgeButton, WearButton
+} from "@wear-m3";
+
+export struct NotificationItem {
+    id: string,
+    title: string,
+    body: string,
+    time: string,
+}
+
+export component NotificationsScreen {
+    in property <[NotificationItem]> items;
+    callback clear-all();
+    callback dismiss();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        WearTimeText {
+            x: 0;
+            y: 12px;
+            time-text: "通知";
+            trailing-text: root.items.length > 0 ? (root.items.length + "") : "";
+        }
+
+        if root.items.length == 0 : VerticalLayout {
+            x: 24px;
+            y: 112px;
+            width: 272px;
+            spacing: 8px;
+            alignment: center;
+
+            Text {
+                text: "暂无新通知";
+                font-family: WearTypography.font-sans;
+                font-size: 16px;
+                font-weight: 700;
+                color: WearPalette.on-surface-variant;
+                horizontal-alignment: center;
+            }
+        }
+
+        if root.items.length > 0 : VerticalLayout {
+            x: 14px;
+            y: 44px;
+            width: 292px;
+            spacing: 8px;
+
+            for item in root.items : Rectangle {
+                height: 66px;
+                border-radius: 26px;
+                background: WearPalette.surface-container;
+
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 3px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: item.title;
+                            font-family: WearTypography.font-sans;
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            color: WearPalette.on-surface;
+                        }
+                        Text {
+                            text: item.time;
+                            font-family: WearTypography.font-sans;
+                            font-size: 10.5px;
+                            color: WearPalette.on-surface-variant;
+                        }
+                    }
+
+                    Text {
+                        text: item.body;
+                        font-family: WearTypography.font-sans;
+                        font-size: 11.5px;
+                        color: WearPalette.primary;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        WearEdgeButton {
+            x: 18px;
+            y: 254px;
+            width: 284px;
+            height: 48px;
+            primary-style: false;
+            text: root.items.length > 0 ? "全部清除" : "关闭";
+            clicked => {
+                if root.items.length > 0 {
+                    root.clear-all();
+                } else {
+                    root.dismiss();
+                }
+            }
+        }
+    }
+}
+
+export component StatusTileScreen {
+    in property <int> battery-pct: 0;
+    in property <bool> charging: false;
+    in property <string> storage-hours: "--";
+    in property <string> active-denoiser: "";
+    callback open-settings();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        WearTimeText { x: 0; y: 12px; time-text: "设备状态"; }
+
+        HorizontalLayout {
+            x: 14px;
+            y: 48px;
+            width: 292px;
+            height: 112px;
+            spacing: 10px;
+
+            // Battery metric squircle card
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 28px;
+                background: WearPalette.surface-container;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: root.battery-pct + "%";
+                        font-family: WearTypography.font-sans;
+                        font-size: 30px;
+                        font-weight: 700;
+                        color: WearPalette.primary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.charging ? "充电中 · 90%限" : "剩余电量";
+                        font-family: WearTypography.font-sans;
+                        font-size: 11.5px;
+                        color: WearPalette.on-surface-variant;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            // Storage hours squircle card
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 28px;
+                background: WearPalette.surface-container;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: root.storage-hours;
+                        font-family: WearTypography.font-sans;
+                        font-size: 28px;
+                        font-weight: 700;
+                        color: WearPalette.on-background;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "96k FLAC 可录";
+                        font-family: WearTypography.font-sans;
+                        font-size: 11.5px;
+                        color: WearPalette.on-surface-variant;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Active AI Denoiser Pill
+        Rectangle {
+            x: 14px;
+            y: 172px;
+            width: 292px;
+            height: 62px;
+            border-radius: 31px;
+            background: WearPalette.primary-container;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: "实时降噪引擎";
+                    font-family: WearTypography.font-sans;
+                    font-size: 11px;
+                    color: WearPalette.on-primary-container.with-alpha(80%);
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.active-denoiser;
+                    font-family: WearTypography.font-sans;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: WearPalette.on-primary-container;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        WearEdgeButton {
+            x: 18px;
+            y: 252px;
+            width: 284px;
+            height: 48px;
+            primary-style: false;
+            text: "更多设置";
+            clicked => { root.open-settings(); }
+        }
+    }
+}
+
+component ShortcutTile {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> emphasized: false;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    height: 118px;
+
+    property <length> press-inset: touch.pressed ? 2px : 0px;
+
+    Rectangle {
+        x: root.press-inset;
+        y: root.press-inset;
+        width: parent.width - 2 * root.press-inset;
+        height: parent.height - 2 * root.press-inset;
+        border-radius: 28px;
+        background: root.emphasized ? WearPalette.primary-container : WearPalette.surface-container;
+
+        animate x, y, width, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+
+        touch := TouchArea { clicked => { root.clicked(); } }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: center;
+                Image {
+                    width: 26px;
+                    height: 26px;
+                    source: root.icon;
+                    colorize: root.emphasized ? WearPalette.on-primary-container : WearPalette.primary;
+                }
+            }
+
+            Text {
+                text: root.label;
+                font-family: WearTypography.font-sans;
+                font-size: 14px;
+                font-weight: 700;
+                color: root.emphasized ? WearPalette.on-primary-container : WearPalette.on-surface;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component ShortcutsTileScreen {
+    callback open-recorder();
+    callback open-minimal();
+    callback open-remote();
+    callback open-pc-audio();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        WearTimeText { x: 0; y: 12px; time-text: "快捷方式"; }
+
+        VerticalLayout {
+            x: 14px;
+            y: 48px;
+            width: 292px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                ShortcutTile { label: "开始录音"; emphasized: true; icon: @image-url("../assets/icons/mic.svg"); clicked => { root.open-recorder(); } }
+                ShortcutTile { label: "极简模式"; icon: @image-url("../assets/icons/waveform.svg"); clicked => { root.open-minimal(); } }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                ShortcutTile { label: "无线遥控"; icon: @image-url("../assets/icons/remote.svg"); clicked => { root.open-remote(); } }
+                ShortcutTile { label: "电脑音频"; icon: @image-url("../assets/icons/headset.svg"); clicked => { root.open-pc-audio(); } }
+            }
+        }
+    }
+}

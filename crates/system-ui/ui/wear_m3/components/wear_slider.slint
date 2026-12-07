@@ -1,0 +1,232 @@
+// WearSlider & WearSegmentedPills — Authentic Wear OS 7 Thick Expressive Slider
+// Grounded directly in SliderTokens.kt + MotionScheme.expressive()
+
+import { WearPalette } from "../theme/wear_palette.slint";
+import { WearTypography } from "../theme/wear_typography.slint";
+import { WearMotion } from "../theme/wear_motion.slint";
+
+export component WearSlider {
+    in-out property <int> value: 5;
+    in property <int> max-steps: 6;
+    in property <image> lead-icon;
+    callback changed-value(int);
+
+    width: 288px;
+    height: 50px;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 25px;
+        background: WearPalette.surface-container;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 8px;
+            alignment: stretch;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: dec-touch.pressed ? WearPalette.on-surface.with-alpha(14%) : transparent;
+                    animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+                    dec-touch := TouchArea {
+                        clicked => {
+                            if root.value > 1 {
+                                root.value -= 1;
+                                root.changed-value(root.value);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        x: 11px;
+                        y: 16.5px;
+                        width: 14px;
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: WearPalette.on-surface;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+
+                bar-box := Rectangle {
+                    height: 22px;
+                    border-radius: 11px;
+                    background: WearPalette.background.with-alpha(35%);
+                    clip: true;
+
+                    HorizontalLayout {
+                        padding: 2px;
+                        spacing: 3px;
+
+                        for idx in root.max-steps : Rectangle {
+                            horizontal-stretch: 1;
+                            height: 18px;
+                            border-top-left-radius: idx == 0 ? 9px : 3px;
+                            border-bottom-left-radius: idx == 0 ? 9px : 3px;
+                            border-top-right-radius: idx == root.max-steps - 1 ? 9px : 3px;
+                            border-bottom-right-radius: idx == root.max-steps - 1 ? 9px : 3px;
+                            background: idx < root.value
+                                ? WearPalette.primary
+                                : WearPalette.surface-container-high.with-alpha(70%);
+                            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+                            if idx >= root.value : Rectangle {
+                                x: (parent.width - 4px) / 2;
+                                y: 7px;
+                                width: 4px;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: WearPalette.primary.with-alpha(45%);
+                            }
+                        }
+                    }
+
+                    TouchArea {
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed) {
+                                root.value = clamp(round((self.mouse-x / bar-box.width) * root.max-steps + 0.4), 1, root.max-steps);
+                                root.changed-value(root.value);
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: inc-touch.pressed ? WearPalette.on-surface.with-alpha(14%) : transparent;
+                    animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+                    inc-touch := TouchArea {
+                        clicked => {
+                            if root.value < root.max-steps {
+                                root.value += 1;
+                                root.changed-value(root.value);
+                            }
+                        }
+                    }
+
+                    if root.lead-icon.width > 0 : VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            Image {
+                                source: root.lead-icon;
+                                width: 20px;
+                                height: 20px;
+                                colorize: WearPalette.on-surface;
+                            }
+                        }
+                    }
+
+                    if root.lead-icon.width == 0 : Rectangle {
+                        width: 36px; height: 36px; background: transparent;
+                        Rectangle { x: 11px; y: 16.5px; width: 14px; height: 3px; border-radius: 1.5px; background: WearPalette.on-surface; }
+                        Rectangle { x: 16.5px; y: 11px; width: 3px; height: 14px; border-radius: 1.5px; background: WearPalette.on-surface; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component WearSegmentedPills {
+    in property <string> opt0;
+    in property <string> opt1;
+    in property <string> opt2;
+    in-out property <int> selected-index: 0;
+    callback selection-changed(int);
+
+    height: 38px;
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 38px;
+            border-top-left-radius: 19px;
+            border-bottom-left-radius: 19px;
+            border-top-right-radius: root.selected-index == 0 ? 19px : 7px;
+            border-bottom-right-radius: root.selected-index == 0 ? 19px : 7px;
+            background: root.selected-index == 0 ? WearPalette.primary : WearPalette.surface-container;
+
+            animate border-top-right-radius, border-bottom-right-radius { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-morph; }
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+            TouchArea { clicked => { root.selected-index = 0; root.selection-changed(0); } }
+            Text {
+                text: root.opt0;
+                font-family: WearTypography.font-sans;
+                font-size: 13px;
+                font-weight: 700;
+                color: root.selected-index == 0 ? WearPalette.on-primary : WearPalette.on-surface;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate color { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 38px;
+            border-radius: root.selected-index == 1 ? 19px : 7px;
+            background: root.selected-index == 1 ? WearPalette.primary : WearPalette.surface-container;
+
+            animate border-radius { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-morph; }
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+            TouchArea { clicked => { root.selected-index = 1; root.selection-changed(1); } }
+            Text {
+                text: root.opt1;
+                font-family: WearTypography.font-sans;
+                font-size: 13px;
+                font-weight: 700;
+                color: root.selected-index == 1 ? WearPalette.on-primary : WearPalette.on-surface;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate color { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            height: 38px;
+            border-top-left-radius: root.selected-index == 2 ? 19px : 7px;
+            border-bottom-left-radius: root.selected-index == 2 ? 19px : 7px;
+            border-top-right-radius: 19px;
+            border-bottom-right-radius: 19px;
+            background: root.selected-index == 2 ? WearPalette.primary : WearPalette.surface-container;
+
+            animate border-top-left-radius, border-bottom-left-radius { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-morph; }
+            animate background { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+
+            TouchArea { clicked => { root.selected-index = 2; root.selection-changed(2); } }
+            Text {
+                text: root.opt2;
+                font-family: WearTypography.font-sans;
+                font-size: 13px;
+                font-weight: 700;
+                color: root.selected-index == 2 ? WearPalette.on-primary : WearPalette.on-surface;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate color { duration: WearMotion.fast-effects; easing: WearMotion.standard; }
+            }
+        }
+    }
+}

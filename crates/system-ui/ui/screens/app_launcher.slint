@@ -1,0 +1,92 @@
+// 03_app_launcher.png — Authentic Wear OS 6 / 7 TransformingLazyColumn App Launcher
+// Borderless WearFilledTonalButton stadium pills, vibrant circular icon medallions,
+// subtle top/bottom edge taper, slim WearPositionIndicator, ZERO iOS `>` chevrons!
+
+import { WearPalette, WearTimeText, WearFilledTonalButton, WearPositionIndicator } from "@wear-m3";
+
+export component AppLauncherScreen {
+    in property <string> clock-text: "14:08";
+
+    callback launch-recorder();
+    callback launch-library();
+    callback launch-remote();
+    callback launch-pc-audio();
+    callback launch-settings();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        WearTimeText {
+            x: 0;
+            y: 10px;
+            time-text: root.clock-text;
+        }
+
+        // 5 Borderless Wear OS 6/7 Stadium App Pills (with subtle TransformingLazyColumn edge taper)
+        VerticalLayout {
+            x: 16px;
+            y: 38px;
+            width: 280px;
+            spacing: 7px;
+
+            WearFilledTonalButton {
+                label: "录音机";
+                emphasized: true;
+                horizontal-inset: 10px;
+                icon: @image-url("../assets/icons/mic.svg");
+                badge-color: WearPalette.primary-container;
+                icon-tint: WearPalette.on-primary-container;
+                clicked => { root.launch-recorder(); }
+            }
+
+            WearFilledTonalButton {
+                label: "录音库";
+                horizontal-inset: 3px;
+                icon: @image-url("../assets/icons/waveform.svg");
+                badge-color: WearPalette.secondary-container;
+                icon-tint: WearPalette.primary;
+                clicked => { root.launch-library(); }
+            }
+
+            WearFilledTonalButton {
+                label: "无线遥控";
+                horizontal-inset: 0px;
+                icon: @image-url("../assets/icons/remote.svg");
+                badge-color: WearPalette.secondary-container;
+                icon-tint: WearPalette.primary;
+                clicked => { root.launch-remote(); }
+            }
+
+            WearFilledTonalButton {
+                label: "电脑音频";
+                horizontal-inset: 3px;
+                icon: @image-url("../assets/icons/headset.svg");
+                badge-color: WearPalette.secondary-container;
+                icon-tint: WearPalette.primary;
+                clicked => { root.launch-pc-audio(); }
+            }
+
+            WearFilledTonalButton {
+                label: "设置";
+                horizontal-inset: 10px;
+                icon: @image-url("../assets/icons/settings.svg");
+                badge-color: WearPalette.surface-container-high;
+                icon-tint: WearPalette.on-surface;
+                clicked => { root.launch-settings(); }
+            }
+        }
+
+        // Authentic Wear OS 6/7 edge-hugging PositionIndicator
+        WearPositionIndicator {
+            x: 306px;
+            y: 82px;
+            thumb-fraction: 0.44;
+            scroll-fraction: 0.05;
+        }
+    }
+}

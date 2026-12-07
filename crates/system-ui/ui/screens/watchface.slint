@@ -1,0 +1,174 @@
+// 01_watchface.png — Pixel Watch Wear OS 6 / 7 Expressive Digital Watch Face
+// Outer circular watch ring adapted into our 320x320 SquirclePerimeterRing (86% battery).
+// Inside: authentic Wear OS Big Time stacked numerals + circular Pixel Watch battery complication.
+
+import { WearPalette, WearTypography, SquirclePerimeterRing } from "@wear-m3";
+
+export component WatchFaceScreen {
+    in property <string> hour-text: "--";
+    in property <string> minute-text: "--";
+    in property <string> weekday-text: "";
+    in property <string> date-text: "";
+    in property <int> battery-pct: 0;
+    in property <string> storage-hours: "--";
+    in property <image> squircle-ring-img;
+
+    callback open-quick-settings();
+    callback open-app-launcher();
+    callback open-recorder();
+    callback cycle-palette();
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // Signature Squircle Perimeter Battery Progress Ring hugging 320x320 bezel
+        SquirclePerimeterRing {
+            ring-image: root.squircle-ring-img;
+            show-base-path: root.squircle-ring-img.width == 0;
+        }
+
+        // Top-Left: Expressive Giant Hour Numerals
+        Text {
+            x: 32px;
+            y: 22px;
+            text: root.hour-text;
+            font-family: WearTypography.font-display;
+            font-size: 104px;
+            font-weight: 700;
+            color: WearPalette.on-background;
+        }
+
+        // Top-Right: Authentic Wear OS Borderless Date + Recording Capacity Complication
+        VerticalLayout {
+            x: 168px;
+            y: 42px;
+            width: 120px;
+            spacing: 7px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: end;
+                Rectangle {
+                    width: 60px;
+                    height: 27px;
+                    border-radius: 13.5px;
+                    background: WearPalette.primary-container;
+
+                    Text {
+                        text: root.weekday-text;
+                        font-family: WearTypography.font-sans;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: WearPalette.on-primary-container;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: root.date-text;
+                font-family: WearTypography.font-sans;
+                font-size: 20px;
+                font-weight: 700;
+                color: WearPalette.on-background;
+                horizontal-alignment: right;
+            }
+
+            Text {
+                text: "可录 " + root.storage-hours;
+                font-family: WearTypography.font-sans;
+                font-size: 12.5px;
+                color: WearPalette.on-surface-variant;
+                horizontal-alignment: right;
+            }
+        }
+
+        // Bottom-Left: Authentic Pixel Watch Circular Battery Complication Ring (zero square card!)
+        Rectangle {
+            x: 34px;
+            y: 178px;
+            width: 84px;
+            height: 84px;
+            border-radius: 42px;
+            background: WearPalette.surface-container-low;
+
+            // Circular tonal progress ring inside complication (86% arc)
+            Path {
+                width: 84px;
+                height: 84px;
+                viewbox-width: 84;
+                viewbox-height: 84;
+                fill: transparent;
+                stroke: WearPalette.surface-container-high;
+                stroke-width: 5px;
+                stroke-line-cap: round;
+                commands: "M 22 68 A 34 34 0 1 1 62 68";
+            }
+            Path {
+                width: 84px;
+                height: 84px;
+                viewbox-width: 84;
+                viewbox-height: 84;
+                fill: transparent;
+                stroke: WearPalette.primary;
+                stroke-width: 5px;
+                stroke-line-cap: round;
+                commands: "M 22 68 A 34 34 0 1 1 73 53";
+            }
+
+            // Crisp bold battery readout in center of circular complication
+            Text {
+                x: 0;
+                y: 23px;
+                width: 84px;
+                text: root.battery-pct;
+                font-family: WearTypography.font-sans;
+                font-size: 25px;
+                font-weight: 700;
+                color: WearPalette.on-background;
+                horizontal-alignment: center;
+            }
+
+            // Subtle charging/battery bolt icon at bottom gap of circular arc
+            Image {
+                x: 34px;
+                y: 58px;
+                width: 16px;
+                height: 16px;
+                source: @image-url("../assets/icons/bolt.svg");
+                colorize: WearPalette.primary;
+            }
+        }
+
+        // Bottom-Right: Expressive Giant Minute Numerals in Primary HCT Accent
+        Text {
+            x: 154px;
+            y: 156px;
+            text: root.minute-text;
+            font-family: WearTypography.font-display;
+            font-size: 104px;
+            font-weight: 700;
+            color: WearPalette.primary;
+        }
+
+        // Subtle Wear OS Page Indicator Dots
+        HorizontalLayout {
+            x: 142px;
+            y: 286px;
+            width: 36px;
+            height: 6px;
+            spacing: 7px;
+            alignment: center;
+
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: WearPalette.primary; }
+            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: WearPalette.outline-variant; }
+            Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: WearPalette.outline-variant; }
+        }
+    }
+}

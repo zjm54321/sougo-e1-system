@@ -1,0 +1,43 @@
+[package]
+name = "system-ui"
+version = "0.1.0"
+edition = "2024"
+description = "E1 320x320 Wear OS 6 Material 3 Expressive UI built on Slint 1.19.1 and official Slint Material Components 1.1"
+license = "MIT"
+
+[lib]
+name = "e1_ui"
+
+[[bin]]
+name = "system-ui"
+path = "src/main.rs"
+
+[features]
+default = ["desktop", "fbdev"]
+desktop = ["slint/backend-winit"]
+fbdev = []
+
+[dependencies]
+e1-core = { path = "../e1-core" }
+slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
+# Winit previously enabled SVG/image decoding incidentally. Keep those
+# pure-Rust capabilities explicit for the same approved icons on fbdev.
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["svg", "image-decoders"] }
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# Static musl cannot link the host fontconfig. Slint already bundles the four
+# approved fonts; Fontique gracefully skips optional system discovery if dlopen
+# is unavailable instead of introducing a dynamic ELF dependency.
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[dev-dependencies]
+tempfile = "3"

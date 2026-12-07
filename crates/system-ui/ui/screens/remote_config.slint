@@ -1,0 +1,130 @@
+// 07_remote_config.png — Authentic Wear OS 6 / 7 Wireless Remote Config + Squircle EdgeButton
+// ZERO giant bordered phone container box!
+// Borderless Wear OS 6/7 stadium key-map pills + WearSwitchButton (PrimaryContainer when ON)
+// + signature Squircle-hugging primary WearEdgeButton ("进入遥控") anchored to the bottom bezel!
+
+import { WearPalette, WearTypography, WearTimeText, WearSwitchButton, WearEdgeButton } from "@wear-m3";
+
+component KeyPill {
+    in property <string> key-label;
+    in property <string> mapped-action;
+    callback clicked();
+
+    height: 40px;
+    horizontal-stretch: 1;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 20px;
+        background: WearPalette.surface-container;
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 20px;
+            background: touch.pressed ? WearPalette.on-surface.with-alpha(10%) : transparent;
+        }
+
+        HorizontalLayout {
+            padding-left: 13px;
+            padding-right: 13px;
+            alignment: space-between;
+
+            Text {
+                text: root.key-label;
+                font-family: WearTypography.font-sans;
+                font-size: 13.5px;
+                font-weight: 700;
+                color: WearPalette.on-surface;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.mapped-action;
+                font-family: WearTypography.font-sans;
+                font-size: 12px;
+                font-weight: 700;
+                color: WearPalette.primary;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component RemoteConfigScreen {
+    in-out property <bool> trackpad-enabled: true;
+    in-out property <int> preset-idx: 0;
+    callback enter-remote();
+
+    property <string> vol-up-act: root.preset-idx == 0 ? "上一页" : "音量+";
+    property <string> vol-dn-act: root.preset-idx == 0 ? "下一页" : "音量-";
+    property <string> rec-act: root.preset-idx == 0 ? "F5放映" : "播放";
+    property <string> stop-act: root.preset-idx == 0 ? "Esc" : "返回";
+    property <string> mark-act: root.preset-idx == 0 ? "黑屏 B" : "静音";
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // Top compact Wear OS header
+        WearTimeText {
+            x: 0;
+            y: 12px;
+            time-text: "无线遥控";
+            trailing-text: "BLE HID";
+        }
+
+        // Borderless Wear OS 6/7 Stadium Key-Map Pills (all 5 physical keys cleanly readable)
+        VerticalLayout {
+            x: 14px;
+            y: 44px;
+            width: 292px;
+            spacing: 7px;
+
+            HorizontalLayout {
+                spacing: 7px;
+                KeyPill { key-label: "音量+"; mapped-action: root.vol-up-act; clicked => { root.preset-idx = mod(root.preset-idx + 1, 2); } }
+                KeyPill { key-label: "音量-"; mapped-action: root.vol-dn-act; clicked => { root.preset-idx = mod(root.preset-idx + 1, 2); } }
+            }
+
+            HorizontalLayout {
+                spacing: 7px;
+                KeyPill { key-label: "录音键"; mapped-action: root.rec-act; clicked => { root.preset-idx = mod(root.preset-idx + 1, 2); } }
+                KeyPill { key-label: "停止键"; mapped-action: root.stop-act; clicked => { root.preset-idx = mod(root.preset-idx + 1, 2); } }
+            }
+
+            KeyPill {
+                key-label: "标记键";
+                mapped-action: root.mark-act;
+                clicked => { root.preset-idx = mod(root.preset-idx + 1, 2); }
+            }
+
+            // Authentic Wear OS 6/7 SwitchButton (PrimaryContainer stadium pill when ON!)
+            WearSwitchButton {
+                height: 48px;
+                label: "屏幕无线触控板";
+                checked <=> root.trackpad-enabled;
+            }
+        }
+
+        // Signature Wear OS 6/7 Squircle-Hugging Bottom EdgeButton CTA
+        WearEdgeButton {
+            x: 10px;
+            y: 256px;
+            width: 300px;
+            height: 54px;
+            primary-style: true;
+            text: "进入遥控";
+            clicked => { root.enter-remote(); }
+        }
+    }
+}

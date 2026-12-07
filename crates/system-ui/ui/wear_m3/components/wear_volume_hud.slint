@@ -1,0 +1,78 @@
+// WearVolumeHud — Full-Screen Wear OS 7 Thick Vertical Pill Volume Overlay with M3E Motion
+
+import { WearPalette } from "../theme/wear_palette.slint";
+import { WearTypography } from "../theme/wear_typography.slint";
+import { WearMotion } from "../theme/wear_motion.slint";
+
+export component WearVolumeHud {
+    in property <int> volume: 65;
+    in property <bool> shown: false;
+    callback dismiss();
+
+    visible: root.shown;
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000.with-alpha(86%);
+
+        TouchArea {
+            clicked => { root.dismiss(); }
+        }
+
+        Rectangle {
+            x: 80px;
+            y: 44px;
+            width: 160px;
+            height: 232px;
+            border-radius: 38px;
+            background: WearPalette.surface-container;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 14px;
+                alignment: center;
+
+                Text {
+                    text: "媒体音量";
+                    font-family: WearTypography.font-sans;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: WearPalette.on-surface-variant;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 58px;
+                        height: 126px;
+                        border-radius: 29px;
+                        background: WearPalette.surface-container-high;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0;
+                            y: parent.height * (1.0 - clamp(root.volume / 100.0, 0.0, 1.0));
+                            width: parent.width;
+                            height: parent.height * clamp(root.volume / 100.0, 0.0, 1.0);
+                            background: WearPalette.primary;
+                            animate y, height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.volume + "%";
+                    font-family: WearTypography.font-sans;
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: WearPalette.primary;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

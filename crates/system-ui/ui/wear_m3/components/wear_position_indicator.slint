@@ -1,0 +1,27 @@
+// WearPositionIndicator — Wear OS 6 / 7 right-bezel slim scrollbar indicator
+
+import { WearPalette } from "../theme/wear_palette.slint";
+
+export component WearPositionIndicator {
+    in property <float> thumb-fraction: 0.42;
+    in property <float> scroll-fraction: 0.08;
+
+    width: 4px;
+    height: 156px;
+
+    Rectangle {
+        width: 4px;
+        height: 100%;
+        border-radius: 2px;
+        background: WearPalette.surface-container-high.with-alpha(70%);
+
+        Rectangle {
+            x: 0;
+            y: parent.height * clamp(root.scroll-fraction, 0.0, 1.0 - root.thumb-fraction);
+            width: 4px;
+            height: max(24px, parent.height * clamp(root.thumb-fraction, 0.15, 0.9));
+            border-radius: 2px;
+            background: WearPalette.primary;
+        }
+    }
+}

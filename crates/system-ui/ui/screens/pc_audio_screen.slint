@@ -1,0 +1,176 @@
+// 12_pc_audio_screen.slint — Wear OS 6 / 7 PC Audio (24-bit UAC2 / BT HFP Streaming)
+// Live streaming telemetry, selectable AI denoiser pill, and real-time level meter
+// inside our signature 320x320 SquirclePerimeterRing!
+
+import {
+    WearPalette, WearTypography, WearMotion,
+    SquirclePerimeterRing, WearEdgeButton
+} from "@wear-m3";
+
+export component PcAudioScreen {
+    in property <image> squircle-ring-img;
+    // 0 = USB UAC2 24-bit, 1 = BT HFP 16k
+    in-out property <int> transport-mode: 0;
+    in-out property <bool> streaming-active: false;
+    in-out property <int> denoiser-index: 0;
+    in property <int> level-db: -60;
+    in property <[float]> meter-bars;
+
+    callback action(string, string);
+
+    property <string> denoiser-name:
+        root.denoiser-index == 0 ? "关闭 · 24-bit 直通" :
+        root.denoiser-index == 1 ? "GTCRN · 16k" :
+        root.denoiser-index == 2 ? "UL-UNAS · 16k" :
+        root.denoiser-index == 3 ? "FastEnhancer-T · 48k" :
+        root.denoiser-index == 4 ? "FastEnhancer-B · 16k" : "FastEnhancer-B · 48k";
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        SquirclePerimeterRing {
+            ring-image: root.squircle-ring-img;
+            show-base-path: root.squircle-ring-img.width == 0;
+        }
+
+        // Top Transport Badge (tap switches UAC2 24-bit <-> BT HFP)
+        HorizontalLayout {
+            x: 0;
+            y: 28px;
+            width: 320px;
+            height: 32px;
+            alignment: center;
+
+            Rectangle {
+                height: 32px;
+                border-radius: 16px;
+                background: WearPalette.surface-container;
+
+                TouchArea {
+                    clicked => {
+                        root.transport-mode = mod(root.transport-mode + 1, 2);
+                        root.action("pcaudio.transport", root.transport-mode == 0 ? "uac2" : "bt_hfp");
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    spacing: 7px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 15px;
+                            height: 15px;
+                            source: root.transport-mode == 0
+                                ? @image-url("../assets/icons/usb.svg")
+                                : @image-url("../assets/icons/bluetooth.svg");
+                            colorize: WearPalette.primary;
+                        }
+                    }
+
+                    Text {
+                        text: root.transport-mode == 0 ? "USB UAC2 · 24-bit" : "BT HFP · mSBC 16k";
+                        font-family: WearTypography.font-sans;
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: WearPalette.on-surface;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Center Streaming Status Headline
+        Text {
+            x: 0;
+            y: 72px;
+            width: 320px;
+            text: root.streaming-active ? "电脑音频 · 实时传输" : "电脑音频 · 已暂停";
+            font-family: WearTypography.font-sans;
+            font-size: 18px;
+            font-weight: 700;
+            color: WearPalette.on-background;
+            horizontal-alignment: center;
+        }
+
+        // Selectable Denoiser Engine Pill
+        HorizontalLayout {
+            x: 0;
+            y: 106px;
+            width: 320px;
+            height: 34px;
+            alignment: center;
+
+            Rectangle {
+                height: 34px;
+                border-radius: 17px;
+                background: WearPalette.primary-container;
+
+                TouchArea {
+                    clicked => {
+                        root.denoiser-index = mod(root.denoiser-index + 1, 6);
+                        root.action("pcaudio.denoiser", root.denoiser-name);
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: center;
+                    Text {
+                        text: root.denoiser-name;
+                        font-family: WearTypography.font-sans;
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        color: WearPalette.on-primary-container;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Live Borderless Level Meter Bars directly on Pure OLED Black
+        HorizontalLayout {
+            x: 44px;
+            y: 158px;
+            width: 232px;
+            height: 68px;
+            spacing: 8px;
+            alignment: center;
+
+            for amp in root.meter-bars : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 11px;
+                    height: root.streaming-active ? max(10px, 64px * amp) : 8px;
+                    border-radius: 5.5px;
+                    background: amp > 0.72 ? WearPalette.primary : WearPalette.primary-container;
+                    animate height { duration: WearMotion.fast-spatial; easing: WearMotion.expressive-spring; }
+                }
+            }
+        }
+
+        // Bottom Squircle-Hugging EdgeButton (Live dB & Mute/Resume toggle)
+        WearEdgeButton {
+            x: 18px;
+            y: 248px;
+            width: 284px;
+            height: 50px;
+            primary-style: !root.streaming-active;
+            secondary-accent: root.level-db + " dB";
+            text: root.streaming-active ? "点击静音" : "恢复传输";
+            clicked => {
+                root.streaming-active = !root.streaming-active;
+                root.action("pcaudio.toggle", root.streaming-active ? "on" : "off");
+            }
+        }
+    }
+}

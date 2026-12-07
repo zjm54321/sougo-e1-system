@@ -1,0 +1,223 @@
+// 06_minimal_pixel.png — Pixel-Font Minimal Mode (Unified Recording Core)
+// Preserved user-approved retro pixel aesthetic using bundled Ark Pixel 12px CJK font.
+// ZERO touch buttons — purely driven by the 5 physical SARADC keys + Power key.
+
+import { WearTypography } from "@wear-m3";
+
+export component MinimalPixelScreen {
+    // 0 = IDLE, 1 = RECORDING, 2 = PAUSED
+    in property <int> rec-state: 0;
+    in property <string> timer-hh: "00";
+    in property <string> timer-mm: "00";
+    in property <string> timer-ss: "00";
+    in property <int> battery-pct: 0;
+    in property <string> remaining-hours: "--";
+    in property <int> mark-count: 0;
+    in property <string> audio-spec: "";
+    in property <int> vu-blocks: 0;
+    in property <int> level-db: -60;
+
+    property <color> px-white: #F5F7FA;
+    property <color> px-silver: #A4AEBE;
+    property <color> px-dim: #5D6675;
+    property <color> px-red: #FF3B30;
+    property <color> px-amber: #FFCA28;
+    property <color> px-green: #38E08E;
+    property <color> px-cell-off: #1C2029;
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: #000000;
+
+        Rectangle {
+            x: 6px;
+            y: 6px;
+            width: 308px;
+            height: 308px;
+            background: #000000;
+            border-width: 2px;
+            border-color: #2A303C;
+
+            // Mini 3-bar pixel audio emblem
+            Rectangle { x: 14px; y: 18px; width: 3px; height: 8px; background: root.px-white; }
+            Rectangle { x: 19px; y: 12px; width: 3px; height: 14px; background: root.px-red; }
+            Rectangle { x: 24px; y: 15px; width: 3px; height: 11px; background: root.px-white; }
+
+            Text {
+                x: 34px;
+                y: 12px;
+                text: "极简模式";
+                font-family: WearTypography.font-pixel;
+                font-size: 14px;
+                color: root.px-white;
+            }
+
+            Text {
+                x: 204px;
+                y: 12px;
+                width: 56px;
+                text: root.battery-pct + "%";
+                font-family: WearTypography.font-pixel;
+                font-size: 14px;
+                color: root.px-white;
+                horizontal-alignment: right;
+            }
+
+            Rectangle {
+                x: 266px;
+                y: 13px;
+                width: 24px;
+                height: 12px;
+                background: #000000;
+                border-width: 2px;
+                border-color: root.px-white;
+
+                Rectangle {
+                    x: 3px;
+                    y: 3px;
+                    width: max(2px, 18px * clamp(root.battery-pct / 100.0, 0.0, 1.0));
+                    height: 6px;
+                    background: root.battery-pct > 20 ? root.px-green : root.px-red;
+                }
+            }
+            Rectangle { x: 290px; y: 16px; width: 3px; height: 6px; background: root.px-white; }
+
+            Rectangle { x: 10px; y: 36px; width: 288px; height: 2px; background: #262C38; }
+
+            Rectangle {
+                x: 78px;
+                y: 52px;
+                width: 152px;
+                height: 30px;
+                background: #101218;
+                border-width: 2px;
+                border-color: root.rec-state == 1 ? root.px-red : root.rec-state == 2 ? root.px-amber : root.px-dim;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 10px;
+                            height: 10px;
+                            background: root.rec-state == 1 ? root.px-red : root.rec-state == 2 ? root.px-amber : root.px-dim;
+                        }
+                    }
+
+                    Text {
+                        text: root.rec-state == 1 ? "录音中" : root.rec-state == 2 ? "已暂停" : "待机";
+                        font-family: WearTypography.font-pixel;
+                        font-size: 16px;
+                        color: root.px-white;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                x: 0;
+                y: 96px;
+                width: 308px;
+                height: 54px;
+                alignment: center;
+                spacing: 0px;
+
+                Text { text: root.timer-hh; font-family: WearTypography.font-pixel; font-size: 48px; color: root.px-white; vertical-alignment: center; }
+                Text { text: ":"; font-family: WearTypography.font-pixel; font-size: 48px; color: root.rec-state == 1 ? root.px-red : root.px-amber; vertical-alignment: center; }
+                Text { text: root.timer-mm; font-family: WearTypography.font-pixel; font-size: 48px; color: root.px-white; vertical-alignment: center; }
+                Text { text: ":"; font-family: WearTypography.font-pixel; font-size: 48px; color: root.rec-state == 1 ? root.px-red : root.px-amber; vertical-alignment: center; }
+                Text { text: root.timer-ss; font-family: WearTypography.font-pixel; font-size: 48px; color: root.px-white; vertical-alignment: center; }
+            }
+
+            Rectangle {
+                x: 16px;
+                y: 164px;
+                width: 276px;
+                height: 22px;
+                background: #0A0C10;
+                border-width: 2px;
+                border-color: #2A303C;
+
+                for idx in 20 : Rectangle {
+                    x: 5px + idx * 13.4px;
+                    y: 4px;
+                    width: 10px;
+                    height: 14px;
+                    background: idx >= root.vu-blocks ? root.px-cell-off :
+                                idx >= 16 ? root.px-red :
+                                idx >= 12 ? root.px-amber :
+                                root.px-green;
+                }
+            }
+
+            Text {
+                x: 16px;
+                y: 196px;
+                text: "余 " + root.remaining-hours + " · " + root.level-db + "dB";
+                font-family: WearTypography.font-pixel;
+                font-size: 13px;
+                color: root.px-white;
+            }
+
+            Text {
+                x: 168px;
+                y: 196px;
+                width: 124px;
+                text: "MARK ×" + root.mark-count;
+                font-family: WearTypography.font-pixel;
+                font-size: 13px;
+                color: root.px-amber;
+                horizontal-alignment: right;
+            }
+
+            Text {
+                x: 0;
+                y: 218px;
+                width: 308px;
+                text: root.audio-spec;
+                font-family: WearTypography.font-pixel;
+                font-size: 12px;
+                color: root.px-silver;
+                horizontal-alignment: center;
+            }
+
+            Rectangle {
+                x: 10px;
+                y: 244px;
+                width: 288px;
+                height: 54px;
+                background: #0B0D12;
+                border-width: 2px;
+                border-color: #262C38;
+
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 6px;
+                    alignment: center;
+
+                    Text {
+                        text: "[录音]启停  [标记]打点  [停止]落盘";
+                        font-family: WearTypography.font-pixel;
+                        font-size: 12px;
+                        color: root.px-white;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: "长按电源 退出极简 · 双击休眠";
+                        font-family: WearTypography.font-pixel;
+                        font-size: 11px;
+                        color: #8C96A8;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

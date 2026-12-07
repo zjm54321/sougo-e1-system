@@ -1,0 +1,166 @@
+// 02_quick_settings.png — Authentic Pixel Watch Wear OS 6 / Wear OS 7 Quick Settings
+// 1) Compact WearTimeText at top
+// 2) 6 bold icon-only morphing tiles (WearIconToggleButton):
+//    OFF = wide oval/stadium pill (border-radius 32px), ON = bold rounded rectangle squircle (18px)!
+// 3) Thick Wear OS 7 Expressive Segmented Brightness Slider (WearSlider)
+// 4) Bottom 3-icon hardware status row (Battery + Wi-Fi + Bluetooth) aligned cleanly along bottom bezel!
+
+import { WearPalette, WearTypography, WearTimeText, WearIconToggleButton, WearSlider } from "@wear-m3";
+
+export component QuickSettingsScreen {
+    in-out property <int> brightness-step: 5;
+    in-out property <bool> wifi-on: false;
+    in-out property <bool> bt-on: false;
+    in-out property <bool> led-on: false;
+    // 0 = 响铃, 1 = 震动, 2 = 静音
+    in-out property <int> ringer-mode: 0;
+    in-out property <bool> saver-on: false;
+    in property <string> clock-text: "--:--";
+    in property <int> battery-pct: 0;
+
+    callback open-settings();
+    callback action(string, string);
+
+    width: 320px;
+    height: 320px;
+
+    Rectangle {
+        width: 320px;
+        height: 320px;
+        background: WearPalette.background;
+
+        // Top compact Wear OS TimeText
+        WearTimeText {
+            x: 0;
+            y: 12px;
+            time-text: root.clock-text;
+        }
+
+        // Row 1: Wi-Fi (ON squircle), 蓝牙 (OFF wide oval pill), 灯效 (ON squircle)
+        HorizontalLayout {
+            x: 16px;
+            y: 44px;
+            width: 288px;
+            height: 64px;
+            spacing: 12px;
+            alignment: center;
+
+            WearIconToggleButton {
+                checked <=> root.wifi-on;
+                icon: @image-url("../assets/icons/wifi.svg");
+                clicked => { root.action("wifi.toggle", root.wifi-on ? "on" : "off"); }
+            }
+
+            WearIconToggleButton {
+                checked <=> root.bt-on;
+                icon: @image-url("../assets/icons/bluetooth.svg");
+                clicked => { root.action("bt.toggle", root.bt-on ? "on" : "off"); }
+            }
+
+            WearIconToggleButton {
+                checked <=> root.led-on;
+                icon: @image-url("../assets/icons/bulb.svg");
+                clicked => { root.action("led.toggle", root.led-on ? "on" : "off"); }
+            }
+        }
+
+        // Row 2: 3-state 响铃/震动/静音 (ON squircle), 省电+ (OFF wide pill), 设置 (OFF wide pill)
+        HorizontalLayout {
+            x: 16px;
+            y: 120px;
+            width: 288px;
+            height: 64px;
+            spacing: 12px;
+            alignment: center;
+
+            WearIconToggleButton {
+                checked: root.ringer-mode != 2;
+                toggleable: false;
+                icon: root.ringer-mode == 2
+                    ? @image-url("../assets/icons/bell_mute.svg")
+                    : @image-url("../assets/icons/bell_ring.svg");
+                clicked => { root.ringer-mode = mod(root.ringer-mode + 1, 3); }
+            }
+
+            WearIconToggleButton {
+                checked <=> root.saver-on;
+                icon: @image-url("../assets/icons/battery_plus.svg");
+            }
+
+            WearIconToggleButton {
+                checked: false;
+                toggleable: false;
+                icon: @image-url("../assets/icons/settings.svg");
+                clicked => { root.open-settings(); }
+            }
+        }
+
+        // Thick Wear OS 7 Expressive Segmented Brightness Slider
+        WearSlider {
+            x: 16px;
+            y: 200px;
+            width: 288px;
+            value <=> root.brightness-step;
+            max-steps: 6;
+            lead-icon: @image-url("../assets/icons/sun.svg");
+            changed-value(v) => { root.action("display.brightness", v + ""); }
+        }
+
+        // Authentic Wear OS 7 Bottom 3-Icon Hardware Status Row (Battery · Wi-Fi · Bluetooth)
+        HorizontalLayout {
+            x: 0;
+            y: 272px;
+            width: 320px;
+            height: 26px;
+            spacing: 18px;
+            alignment: center;
+
+            // 1) Battery status icon + percentage
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: center;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 15px;
+                        height: 15px;
+                        source: @image-url("../assets/icons/bolt.svg");
+                        colorize: WearPalette.primary;
+                    }
+                }
+
+                Text {
+                    text: root.battery-pct + "%";
+                    font-family: WearTypography.font-sans;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: WearPalette.on-surface;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 2) Wi-Fi status icon
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    width: 17px;
+                    height: 17px;
+                    source: @image-url("../assets/icons/wifi.svg");
+                    colorize: root.wifi-on ? WearPalette.primary : WearPalette.outline;
+                }
+            }
+
+            // 3) Bluetooth status icon
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    width: 17px;
+                    height: 17px;
+                    source: @image-url("../assets/icons/bluetooth.svg");
+                    colorize: root.bt-on ? WearPalette.primary : WearPalette.outline;
+                }
+            }
+        }
+    }
+}
