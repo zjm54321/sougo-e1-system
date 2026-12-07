@@ -1,8 +1,0 @@
-[wrap-file]
-directory = rnnoise-model
-source_url = https://media.xiph.org/rnnoise/models/rnnoise_data-0b50c45.tar.gz
-source_fallback_url = https://tarballs.nixos.org/sha256/4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43
-source_filename = rnnoise_data-0b50c45.tar.gz
-source_hash = 4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43
-lead_directory_missing = true
-patch_directory = rnnoise-model

@@ -1,19 +1,35 @@
 {
   "nodes": {
-    "lvgl": {
+    "adbd": {
       "flake": false,
       "locked": {
-        "lastModified": 1778501619,
-        "narHash": "sha256-39U3Pxto6iU3UvETWw+BsmWU/eneSOZQOaP0r8HNCKU=",
-        "owner": "lvgl",
-        "repo": "lvgl",
-        "rev": "933b2352bfec08b231e289546286aa0ef63d5ef8",
+        "lastModified": 1784738903,
+        "narHash": "sha256-kpVK9fLrkQKzXjcZ85VkjCaii3EE+QqfT/ZuyU3hfx0=",
+        "owner": "happyme531",
+        "repo": "standalone-linux-adbd",
+        "rev": "bdb5cdc4b516b3bc71fd2b805bc36190041a9393",
         "type": "github"
       },
       "original": {
-        "owner": "lvgl",
-        "repo": "lvgl",
-        "rev": "933b2352bfec08b231e289546286aa0ef63d5ef8",
+        "owner": "happyme531",
+        "repo": "standalone-linux-adbd",
+        "type": "github"
+      }
+    },
+    "linux-rockchip": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1785290234,
+        "narHash": "sha256-XxFfzoT4Sv8H/hDsxC3RRYZfG76Xq62LMgK6upIV1gU=",
+        "owner": "rockchip-linux",
+        "repo": "kernel",
+        "rev": "77168c8d5ab82399f65a80e9f807b50ba37cf483",
+        "type": "github"
+      },
+      "original": {
+        "owner": "rockchip-linux",
+        "ref": "develop-6.1",
+        "repo": "kernel",
         "type": "github"
       }
     },
@@ -33,47 +49,48 @@
         "type": "github"
       }
     },
-    "rnnoise": {
+    "odas": {
       "flake": false,
       "locked": {
-        "lastModified": 1713143257,
-        "narHash": "sha256-Qaf+0iOprq7ILRWNRkBjsniByctRa/lFVqiU5ZInF/Q=",
-        "owner": "xiph",
-        "repo": "rnnoise",
-        "rev": "904a876dce1f9ab8860c0a5000ed151f9f6eef58",
+        "lastModified": 1793017123,
+        "narHash": "sha256-ERVJouGQ62q1rBnwvK7erGBRvEyroiHXf9RfWHU3d/I=",
+        "owner": "introlab",
+        "repo": "odas",
+        "rev": "004cb824c6073771cb23cf9139f01e9d8581025b",
         "type": "github"
       },
       "original": {
-        "owner": "xiph",
-        "repo": "rnnoise",
-        "rev": "904a876dce1f9ab8860c0a5000ed151f9f6eef58",
-        "type": "github"
-      }
-    },
-    "rnnoiseFix": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1713231592,
-        "narHash": "sha256-UapkQu50YFyry8h3pjM392AgwIFo878ZrLUu12I/NG0=",
-        "owner": "xiph",
-        "repo": "rnnoise",
-        "rev": "372f7b4b76cde4ca1ec4605353dd17898a99de38",
-        "type": "github"
-      },
-      "original": {
-        "owner": "xiph",
-        "repo": "rnnoise",
-        "rev": "372f7b4b76cde4ca1ec4605353dd17898a99de38",
+        "owner": "introlab",
+        "ref": "master",
+        "repo": "odas",
         "type": "github"
       }
     },
     "root": {
       "inputs": {
-        "lvgl": "lvgl",
+        "adbd": "adbd",
+        "linux-rockchip": "linux-rockchip",
         "nixpkgs": "nixpkgs",
-        "rnnoise": "rnnoise",
-        "rnnoiseFix": "rnnoiseFix",
+        "odas": "odas",
+        "u-boot": "u-boot",
         "umtprd": "umtprd"
+      }
+    },
+    "u-boot": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1783381843,
+        "narHash": "sha256-MJf4+MifD7Bzb2Fz11lIgFOaiAPgSbFnbM0Q3k5xWwQ=",
+        "owner": "u-boot",
+        "repo": "u-boot",
+        "rev": "ece349ade2973e220f524ce59e59711cc919263f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "u-boot",
+        "ref": "master",
+        "repo": "u-boot",
+        "type": "github"
       }
     },
     "umtprd": {
@@ -88,8 +105,8 @@
       },
       "original": {
         "owner": "viveris",
+        "ref": "master",
         "repo": "uMTP-Responder",
-        "rev": "8f20c6f8d47d1057c9793aa23bd0a678d54084e3",
         "type": "github"
       }
     }

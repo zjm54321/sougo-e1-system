@@ -1,8 +1,0 @@
-{
-  "id": "library",
-  "title": "录音库",
-  "icon": "graphic_eq",
-  "entry": "app.so",
-  "order": 2,
-  "api_version": 1
-}

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xtask",
+    "crates/system-ui",
+    "crates/e1-core",
+    "crates/system-server",
+    "crates/rec-core",
+    "crates/bootanim",
+    "crates/minimal",
+]
+
+[profile.dev.package.system-ui]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

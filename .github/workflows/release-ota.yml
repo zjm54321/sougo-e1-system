@@ -1,208 +1,114 @@
-name: Build and release signed Sogou E1 OTA
+name: Build and release signed E1 OTA
 
 on:
   push:
     tags: ['SE1A.*']
-  workflow_dispatch:
-    inputs:
-      profile:
-        description: 'release = read-only EROFS; debug = writable ext4'
-        type: choice
-        options: [release, debug, both]
-        default: both
-        required: true
-      auto_tag:
-        description: 'Create the next daily SE1A tag and publish a GitHub Release'
-        type: boolean
-        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-ota-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  identity:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      profiles: ${{ steps.meta.outputs.profiles }}
-      publish: ${{ steps.meta.outputs.publish }}
+  flasher:
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
         with:
-          fetch-depth: 0
-      - name: Select profiles and optional automatic tag
-        id: meta
-        env:
-          EVENT: ${{ github.event_name }}
-          PROFILE: ${{ inputs.profile || 'both' }}
-          AUTO_TAG: ${{ inputs.auto_tag }}
+          dotnet-version: '8.0.x'
+      - name: Build net48 E1Flasher for Windows 7–11
+        shell: pwsh
         run: |
-          set -euo pipefail
-          if [[ $PROFILE == both ]]; then
-            echo 'profiles=["release","debug"]' >> "$GITHUB_OUTPUT"
-          else
-            printf 'profiles=["%s"]\n' "$PROFILE" >> "$GITHUB_OUTPUT"
-          fi
-          if [[ $EVENT == push ]]; then
-            tag=$GITHUB_REF_NAME
-            publish=true
-          elif [[ $AUTO_TAG == true ]]; then
-            tag=$(python3 tools/build/version.py --field next_tag)
-            [[ $tag =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
-            git tag "$tag" "$GITHUB_SHA"
-            git push origin "refs/tags/$tag"
-            publish=true
-          else
-            tag=$(python3 tools/build/version.py --field tag)
-            publish=false
-          fi
-          [[ $tag =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
-          printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: identity
+          dotnet build tools/flasher/E1Flasher.csproj --configuration Release --output out -p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: E1Flasher
+          path: out/E1Flasher.exe
+          if-no-files-found: error
+  release:
+    needs: flasher
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: ${{ fromJSON(needs.identity.outputs.profiles) }}
     env:
-      SOGOU_WORK_DIR: ${{ github.workspace }}/.work
-      SOGOU_OUT_DIR: ${{ github.workspace }}/out
-      SOGOU_USE_SYSTEM_TOOLS: '1'
-      SOGOU_PROFILE: ${{ matrix.profile }}
-      SOGOU_TAG_OVERRIDE: ${{ needs.identity.outputs.tag }}
-      SOGOU_LLVM_VERSION: '23.1.5'
-      JOBS: '4'
+      E1_PROFILE: release
+      E1_TAG_OVERRIDE: ${{ github.ref_name }}
+      BL31_URL: ${{ vars.SE1_BL31_URL }}
+      BL31_SHA256: ${{ vars.SE1_BL31_SHA256 }}
+      DDR_URL: ${{ vars.SE1_DDR_URL }}
+      DDR_SHA256: ${{ vars.SE1_DDR_SHA256 }}
+      FIRMWARE_URL: ${{ vars.SE1_RTW_FIRMWARE_URL }}
+      FIRMWARE_SHA256: ${{ vars.SE1_RTW_FIRMWARE_SHA256 }}
+      BLUETOOTH_FIRMWARE_URL: ${{ vars.SE1_BLUETOOTH_FIRMWARE_URL }}
+      BLUETOOTH_FIRMWARE_SHA256: ${{ vars.SE1_BLUETOOTH_FIRMWARE_SHA256 }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install Nix for the locked LLVM 23.1.5 musl environment
-        uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            cores = 4
-            max-jobs = 1
-
-      - name: Compute immutable profile identity before generated artifacts
-        id: meta
+      - uses: DeterminateSystems/nix-installer-action@v19
+      - uses: DeterminateSystems/magic-nix-cache-action@v13
+      - name: Native Nix workspace checks
+        run: nix flake check --print-build-logs
+      - name: Native immutable firmware packages
+        run: |
+          nix build .#xtask .#packages-aarch64 --out-link result --print-build-logs
+          mkdir -p out/bin
+          cp -L result-1/bin/* out/bin/
+      - name: Fetch board firmware blobs outside the Nix store
         run: |
           set -euo pipefail
-          python3 tools/build/version.py --profile "$SOGOU_PROFILE" --format github-env >> "$GITHUB_ENV"
-          printf 'build_id=%s\n' "$(python3 tools/build/version.py --profile "$SOGOU_PROFILE" --field build_id)" >> "$GITHUB_OUTPUT"
-          nix develop --command bash -euc 'clang --version; ld.lld --version; meson --version'
-
-      - name: Fetch exact BSP sources with Python
-        run: |
-          set -euo pipefail
-          nix develop --command python3 tools/build/fetch_sources.py
-
-      - name: Run native LLVM 23 Meson tests
-        run: |
-          set -euo pipefail
-          nix develop --command bash -euc '
-          meson setup build/host --native-file "$SOGOU_MESON_NATIVE_FILE" \
-            -Dprofile=debug -Denable_host_tests=true -Denable_asan_ubsan=true
-          meson compile -C build/host -j "$JOBS"
-          meson test -C build/host --num-processes 1 --print-errorlogs
-          '
-
-      - name: Build aarch64-linux-musl packages directly with Meson
-        run: |
-          set -euo pipefail
-          nix develop --command bash -euc '
-          meson setup "build/aarch64-$SOGOU_PROFILE" --cross-file "$SOGOU_MESON_CROSS_FILE" \
-            --native-file "$SOGOU_MESON_NATIVE_FILE" --prefix=/ --libdir=lib -Dprofile="$SOGOU_PROFILE" \
-            -Dbuild_id="$SOGOU_BUILD_ID" -Denable_host_tests=false -Denable_asan_ubsan=false -Denable_firmware=true
-          meson compile -C "build/aarch64-$SOGOU_PROFILE" -j "$JOBS" packages
-          meson install -C "build/aarch64-$SOGOU_PROFILE" --destdir "$SOGOU_OUT_DIR" --no-rebuild --strip
-          '
-
-      - name: Build Alpine rootfs and full Meson firmware, sign and verify OTA
+          [[ $GITHUB_REF_NAME =~ ^SE1A\.[0-9]{6}\.[0-9]{3}$ ]]
+          for name in BL31_URL BL31_SHA256 DDR_URL DDR_SHA256 FIRMWARE_URL FIRMWARE_SHA256 BLUETOOTH_FIRMWARE_URL BLUETOOTH_FIRMWARE_SHA256; do
+            [[ -n ${!name} ]] || { echo "Missing release input: $name" >&2; exit 1; }
+          done
+          mkdir -p "$RUNNER_TEMP/e1-firmware" out/firmware/rtw88 out/firmware/rtl_bt
+          curl --fail --location "$BL31_URL" -o "$RUNNER_TEMP/e1-firmware/bl31"
+          curl --fail --location "$DDR_URL" -o "$RUNNER_TEMP/e1-firmware/ddr.bin"
+          curl --fail --location "$FIRMWARE_URL" -o out/firmware/rtw88/rtw8723d_fw.bin
+          curl --fail --location "$BLUETOOTH_FIRMWARE_URL" -o out/firmware/rtl_bt/rtl8723ds_fw.bin
+          printf '%s  %s\n' "$BL31_SHA256" "$RUNNER_TEMP/e1-firmware/bl31" \
+            "$DDR_SHA256" "$RUNNER_TEMP/e1-firmware/ddr.bin" \
+            "$FIRMWARE_SHA256" out/firmware/rtw88/rtw8723d_fw.bin \
+            "$BLUETOOTH_FIRMWARE_SHA256" out/firmware/rtl_bt/rtl8723ds_fw.bin | sha256sum --check
+          echo "BL31=$RUNNER_TEMP/e1-firmware/bl31" >> "$GITHUB_ENV"
+          echo "E1_DDR=$RUNNER_TEMP/e1-firmware/ddr.bin" >> "$GITHUB_ENV"
+      - name: Assemble Alpine and sign RAUC outside the Nix store
         env:
           RAUC_SIGNING_KEY_PEM: ${{ secrets.RAUC_SIGNING_KEY_PEM }}
-          RAUC_SIGNING_KEY: ${{ github.workspace }}/system/keys/rauc-signing.key.pem
+          RAUC_SIGNING_KEY: ${{ runner.temp }}/e1-release.key.pem
           RAUC_SIGNING_CERT: ${{ github.workspace }}/system/keys/rauc-release.cert.pem
         run: |
           set -euo pipefail
-          cleanup_key() {
-            if [[ -f "$RAUC_SIGNING_KEY" && ! -L "$RAUC_SIGNING_KEY" ]]; then
-              shred --remove=unlink -- "$RAUC_SIGNING_KEY"
-            fi
-          }
-          trap cleanup_key EXIT
-          [[ -n $RAUC_SIGNING_KEY_PEM ]] || { echo "RAUC_SIGNING_KEY_PEM is required" >&2; exit 1; }
-          [[ ! -e $RAUC_SIGNING_KEY && ! -L $RAUC_SIGNING_KEY ]]
+          test -n "$RAUC_SIGNING_KEY_PEM"
+          test ! -e "$RAUC_SIGNING_KEY"
+          test ! -L "$RAUC_SIGNING_KEY"
+          trap 'rm -f -- "$RAUC_SIGNING_KEY"' EXIT
           (umask 077; printf '%s\n' "$RAUC_SIGNING_KEY_PEM" > "$RAUC_SIGNING_KEY")
           unset RAUC_SIGNING_KEY_PEM
-          nix develop --command bash -euc '
-          python3 system/alpine/prepare_rauc_keys.py
-          meson compile -C "build/aarch64-$SOGOU_PROFILE" -j "$JOBS" ota
-          grep -F "FOCUSED_VERIFICATION=PASS" out/verify-kernel.log
-          strings .work/kernel-out/vmlinux | grep "Linux version .*clang version 23"
-          rauc info --confopt=keyring:check-purpose=codesign \
-             --keyring system/keys/rauc-ca.cert.pem "out/sogou-e1-$SOGOU_BUILD_ID.raucb"
-          mkdir -p out/release
-          cp "out/sogou-e1-$SOGOU_BUILD_ID.raucb" out/release/
-          (cd out/release; sha256sum *.raucb > "SHA256SUMS-$SOGOU_PROFILE")
-          '
-
-      - name: Remove signer after any failure
-        if: always()
-        run: |
-          key="$GITHUB_WORKSPACE/system/keys/rauc-signing.key.pem"
-          if [[ -f $key && ! -L $key ]]; then shred --remove=unlink -- "$key"; fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ota-${{ matrix.profile }}
-          if-no-files-found: error
-          compression-level: 0
-          path: out/release/*
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sogou-e1-${{ steps.meta.outputs.build_id }}-ab
-          if-no-files-found: error
-          compression-level: 0
-          path: |
-            out/boot_a.img
-            out/rootfs_a.img
-            out/resource.img
-            out/uboot.img
-
-  publish:
-    needs: [identity, build]
-    if: needs.identity.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
+          nix develop --command cargo xtask kernel
+          nix develop --command cargo xtask uboot --mode spl-ab
+          nix develop --command cargo xtask rootfs --prebuilt --profile release
+          nix develop --command cargo xtask ota --profile release
+          nix develop --command cargo xtask flash-bundle
       - uses: actions/download-artifact@v4
         with:
-          pattern: ota-*
-          merge-multiple: true
-          path: release
-      - name: Combine and verify checksums
+          name: E1Flasher
+          path: out
+      - name: Hash all release artifacts
         run: |
-          cd release
-          cat SHA256SUMS-* > SHA256SUMS
-          sha256sum -c SHA256SUMS
+          (cd out; sha256sum E1Flasher.exe ./*.raucb flash-bundle.zip > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.identity.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: Sogou E1 ${{ needs.identity.outputs.tag }}
+          tag_name: ${{ github.ref_name }}
+          name: E1 ${{ github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release/*.raucb
-            release/SHA256SUMS
+            out/E1Flasher.exe
+            out/*.raucb
+            out/flash-bundle.zip
+            out/SHA256SUMS.txt

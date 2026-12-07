@@ -1,8 +1,0 @@
-{
-  "id": "recorder",
-  "title": "录音机",
-  "icon": "mic",
-  "entry": "app.so",
-  "order": 1,
-  "api_version": 1
-}

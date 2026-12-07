@@ -1,5 +1,0 @@
-option('profile', type: 'combo', choices: ['debug', 'release'], value: 'debug', description: 'Firmware build profile')
-option('build_id', type: 'string', value: '', description: 'Override the automatic tools/build/version.py build ID')
-option('enable_host_tests', type: 'boolean', value: true, description: 'Register host tests for native builds')
-option('enable_asan_ubsan', type: 'boolean', value: false, description: 'Instrument native builds with AddressSanitizer and UndefinedBehaviorSanitizer')
-option('enable_firmware', type: 'boolean', value: false, description: 'Expose kernel, uboot, rootfs and ota targets (requires external BSP tools and sources)')

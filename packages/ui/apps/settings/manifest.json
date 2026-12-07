@@ -1,8 +1,0 @@
-{
-  "id": "settings",
-  "title": "设置",
-  "icon": "settings",
-  "entry": "app.so",
-  "order": 4,
-  "api_version": 1
-}

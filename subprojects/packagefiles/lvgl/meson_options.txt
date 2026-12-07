@@ -1,2 +1,0 @@
-option('enable_asan_ubsan', type: 'boolean', value: false,
-  description: 'Disable only the incompatible LVGL 9.2 erased-callback function check')

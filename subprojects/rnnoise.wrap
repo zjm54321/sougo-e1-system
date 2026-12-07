@@ -1,6 +1,0 @@
-[wrap-git]
-url = https://github.com/xiph/rnnoise.git
-revision = 904a876dce1f9ab8860c0a5000ed151f9f6eef58
-depth = 1
-patch_directory = rnnoise
-diff_files = rnnoise/compile-fix.patch

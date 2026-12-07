@@ -4,11 +4,11 @@ system/keys/*private*
 *.key
 *.nmconnection
 out/
-/build/
+build/
+/target*
+crates/*/target*
 .work/
-subprojects/lvgl/
-subprojects/rnnoise/
-subprojects/rnnoise-model/
+subprojects/adbd/
 subprojects/umtprd/
 subprojects/packagecache/
 subprojects/.wraplock
@@ -24,11 +24,6 @@ __pycache__/
 .slim/
 *.log
 !system/keys/rauc-ca.cert.pem
-# Generated host executables, DSP fixtures and diagnostics are not source inputs.
-packages/dsp/sogou-audio-dsp-host
-packages/dsp/test-latency-host
-packages/dsp/.verify-*/
-packages/dsp/validation-report.json
 tools/flasher/validation/
 tools/flasher/generated/
 tools/flasher/stock_backup/

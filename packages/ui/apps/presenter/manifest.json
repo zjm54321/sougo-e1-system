@@ -1,8 +1,0 @@
-{
-  "id": "presenter",
-  "title": "翻页笔",
-  "icon": "present_to_all",
-  "entry": "app.so",
-  "order": 45,
-  "api_version": 1
-}
